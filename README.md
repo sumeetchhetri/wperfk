@@ -13,7 +13,7 @@ wperfk brings together the best of the four tools most engineers reach for:
 
 Existing wrk/wrk2 Lua scripts run unmodified.
 
-> **Status: alpha.** The roadmap is complete: wrk and wrk2 modes in one binary, the combined Lua API, autocannon/vegeta-style options, `--json` for [GATF](https://github.com/sumeetchhetri/gatf), native Windows builds, package managers, HAR import, Prometheus and llhttp. See the [roadmap](#roadmap).
+> **Status: alpha.** The first roadmap (P0–P11) is complete: wrk and wrk2 modes in one binary, the combined Lua API, autocannon/vegeta-style options, `--json` for [GATF](https://github.com/sumeetchhetri/gatf), native Windows builds, package managers, HAR import, Prometheus and llhttp. The second (P12 onwards) closes the gaps found by comparing wperfk with k6, oha and others. See the [roadmap](#roadmap).
 
 ## Why this exists
 
@@ -81,6 +81,13 @@ This is our reading of the licences, not legal advice. If any upstream author se
 | Live reporting interval | `--progress <T>` | P5 |
 | DNS overrides | `--resolve host:port:addr` (curl-style) | P5 |
 | Prometheus exporter | `--prometheus [HOST:]PORT` | P6 |
+
+### From k6
+
+| Idea | wperfk feature | Phase |
+|---|---|---|
+| Thresholds that fail the CI job | `--threshold 'p99<250ms'` (repeatable), exit code 4; also on `wperfk merge` | P12 |
+| `dropped_iterations`: say when the target rate wasn't reached | `Rate:` line with achieved %, max schedule lag, and the likely cause | P12 |
 
 ### Deliberately not adopted
 
@@ -167,10 +174,30 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 | `--resolve <H:P:A>` | Connect to address A for host H port P, keeping H for Host, SNI and verification (curl syntax) |
 | `--unix-socket <P>` | Connect to a Unix socket; the URL still sets Host, path and scheme (like curl) |
 | `--prometheus <[H:]P>` | Serve live metrics at `/metrics` (default host 127.0.0.1) |
+| `--threshold <E>` | Pass/fail criterion, repeatable or comma-separated. Any failure gives exit code 4 (see below) |
 
 CLI `-m/--body/-H` set defaults. A `-s` script can still override them.
 
-**Exit codes:** 0 success, 1 usage or setup error, 2 `--bailout` reached, 3 `--expect-*` mismatches.
+**Exit codes:** 0 success, 1 usage or setup error, 2 `--bailout` reached, 3 `--expect-*` mismatches, 4 a `--threshold` failed. When several apply, the lowest code wins.
+
+**Thresholds** are checked on the final results, after `--warmup`. `METRIC OP VALUE`, with `OP` one of `<` `<=` `>` `>=`:
+
+| Metric | Value |
+|---|---|
+| `p50`, `p99`, `p99.9` (or `p99_9`), any `pN`; `mean`, `min`, `max`, `stdev` | Latency: `us`, `ms` (default) or `s`. In `-R` mode this is the CO-corrected latency |
+| `rps`, `requests` | Number, optional `k` / `M` |
+| `errors` | A count (`errors<10`), or a percentage of requests plus socket errors (`errors<0.1%`) |
+| `achieved` | `-R` only: completed requests as a % of those the rate scheduled |
+| `lag` | `-R` only: the furthest any request was sent behind its schedule (time units as latency) |
+
+```sh
+wperfk -t4 -c200 -d60s -R 5000 --threshold 'p99<250ms,errors<0.1%' --threshold 'achieved>=95%' URL
+wperfk merge --threshold 'p99.9<1s' node*.hist   # the same check on a distributed run
+```
+
+A metric with no data (for example latency when nothing completed) fails its threshold.
+
+**Target rate.** In `-R` mode the report adds a `Rate:` line: the share of scheduled requests that completed, and the worst schedule lag. Below 95% it adds a warning with the likely cause. If the measured response time means the connections can't carry the rate (one request, or one `-p` batch, in flight per connection), it says so and suggests a `-c` value. Otherwise the server, or this machine's CPU, couldn't keep up. Either way the latency includes the time requests waited behind the schedule.
 
 **Targets file** (vegeta's HTTP format, or a HAR file). Targets are separated by a blank line, lines starting with `#` are comments, and `@file` sets the body. All targets must share one scheme, host and port. `-H` headers and `--body` apply to every target unless it sets its own:
 
@@ -203,13 +230,15 @@ wperfk merge --json node*.hist > combined.json
  "threads":2,"connections":4,"duration_s":2,"runtime_us":2001234,
  "pipeline":1,"warmup_s":0,"requests_limit":0,"bailout":0,"stopped_by":"duration",
  "requests":202,"bytes":34436,"requests_per_sec":100.94,"bytes_per_sec":17207.8,
+ "rate_achieved_pct":100.94,"schedule_lag_max_us":1830,"rate_limited_by":"none",
  "errors":{"total":0,"connect":0,"read":0,"write":0,"timeout":0,"status":0,"mismatch":0},
  "status_codes":{"200":202},"latency_unit":"us",
  "latency":{"min":…,"max":…,"mean":…,"stdev":…,"p50":…,"p75":…,"p90":…,"p99":…,"p99_9":…,"p99_99":…,"p99_999":…},
- "latency_uncorrected":{…}}
+ "latency_uncorrected":{…},
+ "thresholds":{"passed":true,"results":[{"expr":"p99<250ms","pass":true,"actual":6360.00,"limit":250000.00}]}}
 ```
 
-`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures.
+`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
 
 ## Release assets
 
@@ -270,6 +299,22 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P4 | Homebrew tap, Scoop bucket, winget | ✅ done |
 | P5 | `--progress`, `--targets`, `--hist-out` + `merge`, `--expect-*`, `--status-codes`, mTLS/SNI/verify, `--resolve` | ✅ done |
 | P6 | Unix sockets, HAR import, Prometheus exporter, llhttp in place of the archived `http_parser` | ✅ done |
+| P7–P11 | CI and release fixes found by the first real runs; every release asset verified on its own platform | ✅ done |
+| P12 | `--threshold` (exit 4, also on `merge`); target-rate achieved %, schedule lag and cause in `-R` mode | ✅ done |
+| P13 | Tests: a stalling server that proves the CO correction, unit tests for the parsers and merge, fuzzing | planned |
+| P14 | Connection lifecycle: transparent reconnect, `--no-keepalive`, connect/TLS timing, `--source-ip` | planned |
+| P15 | `bench/` harness against wrk, oha, vegeta, k6; CI regression gate against wrk | planned |
+| P16 | Load shapes: `--stages` for rate and connections | planned |
+| P17 | Per-second HdrHistogram interval log | planned |
+| P18 | Per-target and tagged statistics | planned |
+| P19 | Targets on more than one origin | planned |
+| P20 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
+| P21 | Unary gRPC | planned |
+| P22 | Self-contained HTML report | planned |
+| P23 | Shared read-only data feeder for Lua | planned |
+| P24 | Agent mode: coordinated distributed runs | planned |
+
+How wperfk compares with k6, Gatling, Locust, oha, vegeta and others, and why the phases are in this order: [docs/COMPARISON.md](docs/COMPARISON.md).
 
 ## Known limitations
 

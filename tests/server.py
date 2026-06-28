@@ -1,4 +1,4 @@
-import http.server, json, socketserver, ssl, sys, threading
+import http.server, json, socketserver, ssl, sys, threading, time
 # usage: server.py PORT [CERT KEY [CLIENT_CA]]   (CLIENT_CA: require client certs)
 hits = {}
 lock = threading.Lock()
@@ -32,6 +32,8 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'HTTP/1.1 200 OK\nContent-Length: 2\n\nok'); return
         if self.path=='/drop':            # keep-alive response, then the server closes anyway
             self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'); self.close_connection=True; return
+        if self.path=='/slow':            # fixed 50 ms response time (rate-not-reached tests)
+            time.sleep(0.05)
         if self.path=='/204':
             self.send_response(204); self.end_headers(); return
         if self.path=='/big':

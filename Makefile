@@ -55,7 +55,7 @@ ifeq ($(STATIC),1)
 endif
 
 SRC  := wrk.c net.c ssl.c aprintf.c stats.c script.c units.c \
-		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c $(WIN_SRC)
+		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c thresholds.c $(WIN_SRC)
 BIN  := wperfk$(EXE)
 
 LLHTTP_OBJ := $(ODIR)/llhttp_api.o $(ODIR)/llhttp_http.o $(ODIR)/llhttp.o

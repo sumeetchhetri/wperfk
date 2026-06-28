@@ -128,8 +128,12 @@ static void usage() {
            "                           sets Host, path and scheme               \n"
            "        --prometheus <[H:]P> Serve live metrics for Prometheus      \n"
            "                           (default host 127.0.0.1)                 \n"
+           "        --threshold   <E>  Pass/fail criterion, repeatable; exit 4 on\n"
+           "                           failure. E.g. 'p99<250ms', 'errors<0.1%%', \n"
+           "                           'rps>=1k', 'achieved>=95%%' (with -R)     \n"
            "                                                      \n"
-           "  wperfk merge [--json] <hist files...>  Combine --hist-out results \n"
+           "  wperfk merge [--json] [--threshold E]... <hist files...>          \n"
+           "                           Combine --hist-out results               \n"
            "                                                      \n"
            "  Numeric arguments may include a SI unit (1k, 1M, 1G)\n"
            "  Time arguments may include a time unit (2s, 2m, 2h)\n");
@@ -305,6 +309,7 @@ int main(int argc, char **argv) {
     uint64_t start    = warmup_end;
     uint64_t complete = 0;
     uint64_t bytes    = 0;
+    uint64_t lag_max  = 0;
     errors errors     = { 0 };
     uint64_t *status_codes = zcalloc(600 * sizeof(uint64_t));
 
@@ -328,6 +333,7 @@ int main(int argc, char **argv) {
         thread *t = &threads[i];
         complete += t->complete;
         bytes    += t->bytes;
+        lag_max   = MAX(lag_max, t->lag_max);
 
         errors.connect += t->errors.connect;
         errors.read    += t->errors.read;
@@ -398,6 +404,23 @@ int main(int argc, char **argv) {
     printf("Requests/sec: %9.2Lf\n", req_per_s);
     printf("Transfer/sec: %10sB\n", format_binary(bytes_per_s));
 
+    uint64_t sched_us = stopped_by == STOP_DURATION ? MIN(runtime_us, cfg.duration * 1000000) : runtime_us;
+    rate_report rr = make_rate_report(cfg.rate, complete, sched_us, lag_max, u_latency_histogram,
+                                      cfg.connections, MAX(cfg.pipeline, 1));
+    if (cfg.rate) {
+        bool complete_run = stopped_by == STOP_DURATION || stopped_by == STOP_REQUESTS;
+        print_rate_report(&rr, cfg.rate, u_latency_histogram, cfg.connections,
+                          complete_run ? MAX(cfg.pipeline, 1) : 0);
+    }
+
+    run_result result = {
+        .latency = latency_histogram, .requests = complete, .rps = (double) req_per_s,
+        .errors = errors, .rate_mode = cfg.rate > 0,
+        .achieved_pct = rr.achieved_pct, .lag_max_us = rr.lag_max_us,
+    };
+    bool thresholds_ok = thresholds_check(&result);
+    thresholds_print(stdout);
+
     if (script_has_done(L)) {
         script_summary(L, runtime_us, complete, bytes);
         script_errors(L, &errors);
@@ -406,7 +429,7 @@ int main(int argc, char **argv) {
 
     if (json_out) {
         print_json(json_out, url, runtime_us, complete, bytes, &errors,
-                   latency_histogram, u_latency_histogram, status_codes);
+                   latency_histogram, u_latency_histogram, status_codes, &rr);
         fclose(json_out);
     }
 
@@ -414,7 +437,7 @@ int main(int argc, char **argv) {
         hist_meta m = {
             .runtime_us = runtime_us, .requests = complete, .bytes = bytes,
             .rate = cfg.rate, .threads = cfg.threads, .connections = cfg.connections,
-            .errors = errors,
+            .lag_max_us = lag_max, .errors = errors,
         };
         if (write_hist(cfg.hist_out, url, &m, status_codes, latency_histogram, u_latency_histogram)) {
             fprintf(stderr, "unable to write %s: %s\n", cfg.hist_out, strerror(errno));
@@ -429,6 +452,9 @@ int main(int argc, char **argv) {
     }
     if (errors.mismatch) {
         return 3;
+    }
+    if (!thresholds_ok) {
+        return 4;
     }
     return 0;
 }
@@ -600,6 +626,7 @@ static int end_warmup(aeEventLoop *loop, long long id, void *data) {
     memset(&thread->errors, 0, sizeof(thread->errors));
     memset(thread->status_codes, 0, sizeof(thread->status_codes));
     thread->errors_reported = 0;
+    thread->lag_max = 0;
     hdr_reset(thread->latency_histogram);
     hdr_reset(thread->u_latency_histogram);
     thread->start   = time_us();
@@ -677,6 +704,12 @@ static uint64_t usec_to_next_send(connection *c) {
     if (!cfg.rate) return 0; // closed loop: send as soon as possible
 
     uint64_t next_start_time = c->thread_start + (c->complete / c->throughput);
+
+    // How far this send is behind its place in the original schedule.
+    thread *t = c->thread;
+    if (now > next_start_time && !t->warming && now - next_start_time > t->lag_max) {
+        t->lag_max = now - next_start_time;
+    }
 
     bool send_now = true;
 
@@ -1040,6 +1073,7 @@ static struct option longopts[] = {
     { "resolve",        required_argument, NULL, OPT_RESOLVE },
     { "unix-socket",    required_argument, NULL, OPT_UNIX },
     { "prometheus",     required_argument, NULL, OPT_PROMETHEUS },
+    { "threshold",      required_argument, NULL, OPT_THRESHOLD },
     { NULL,             0,                 NULL,  0  }
 };
 
@@ -1153,6 +1187,9 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
             case OPT_PROMETHEUS:
                 cfg->prometheus = optarg;
                 break;
+            case OPT_THRESHOLD:
+                if (threshold_add(optarg)) return -1;
+                break;
             case 'm':
                 cfg->method = optarg;
                 break;
@@ -1190,6 +1227,11 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
     }
 
     if (!target_url || !cfg->threads || !cfg->duration) return -1;
+
+    if (threshold_needs_rate() && !cfg->rate) {
+        fprintf(stderr, "--threshold on achieved or lag needs -R\n");
+        return -1;
+    }
 
     if (!script_parse_url(target_url, parts)) {
         fprintf(stderr, "invalid URL: %s\n", target_url);
@@ -1332,7 +1374,8 @@ static void json_latency(FILE *out, const char *name, struct hdr_histogram *h) {
 
 static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t complete,
                        uint64_t bytes, errors *e, struct hdr_histogram *latency,
-                       struct hdr_histogram *u_latency, uint64_t *status_codes) {
+                       struct hdr_histogram *u_latency, uint64_t *status_codes,
+                       const rate_report *rr) {
     double runtime_s = runtime_us / 1000000.0;
     uint64_t total_errors = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
 
@@ -1351,6 +1394,13 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
                  ",\"requests_per_sec\":%.2f,\"bytes_per_sec\":%.2f",
             runtime_us, complete, bytes,
             runtime_s > 0 ? complete / runtime_s : 0.0, runtime_s > 0 ? bytes / runtime_s : 0.0);
+    if (cfg.rate) {
+        fprintf(out, ",\"rate_achieved_pct\":%.2f,\"schedule_lag_max_us\":%"PRIu64
+                     ",\"rate_limited_by\":", rr->achieved_pct, rr->lag_max_us);
+        json_string(out, rr->limited_by);
+    } else {
+        fprintf(out, ",\"rate_achieved_pct\":null,\"schedule_lag_max_us\":null,\"rate_limited_by\":null");
+    }
     fprintf(out, ",\"errors\":{\"total\":%"PRIu64",\"connect\":%u,\"read\":%u,\"write\":%u"
                  ",\"timeout\":%u,\"status\":%u,\"mismatch\":%u}",
             total_errors, e->connect, e->read, e->write, e->timeout, e->status, e->mismatch);
@@ -1364,7 +1414,49 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     json_latency(out, "latency", latency);
     fputc(',', out);
     json_latency(out, "latency_uncorrected", u_latency);
+    thresholds_json(out);
     fprintf(out, "}\n");
+}
+
+// -R: share of the scheduled requests that completed, worst schedule lag, and
+// a best guess at the cause when the rate fell short. pipeline 0: cause unknown.
+static rate_report make_rate_report(uint64_t rate, uint64_t complete, uint64_t sched_us,
+                                    uint64_t lag_max, struct hdr_histogram *u_latency,
+                                    uint64_t connections, uint64_t pipeline) {
+    rate_report rr = { .lag_max_us = lag_max, .limited_by = "none" };
+    double scheduled = rate * (sched_us / 1e6);
+    rr.achieved_pct = scheduled > 0 ? 100.0 * complete / scheduled : 0;
+    if (!rate || rr.achieved_pct >= RATE_OK_PCT) return rr;
+
+    rr.limited_by = "unknown";
+    double mean = u_latency->total_count ? hdr_mean(u_latency) : 0;
+    // One request (or pipeline batch) in flight per connection: at the measured
+    // response time the connections cannot carry more than this.
+    if (pipeline && mean > 0 && connections * (double) pipeline * 1e6 / mean < rate) {
+        rr.limited_by = "connections";
+    }
+    return rr;
+}
+
+// pipeline 0: incomplete run (bailout, signal), report without a warning.
+static void print_rate_report(const rate_report *rr, uint64_t rate, struct hdr_histogram *u_latency,
+                              uint64_t connections, uint64_t pipeline) {
+    printf("Rate: target %"PRIu64" req/s, achieved %.1f%%, max schedule lag %s\n",
+           rate, rr->achieved_pct, format_time_us(rr->lag_max_us));
+    if (!pipeline || !strcmp(rr->limited_by, "none")) return;
+
+    if (!strcmp(rr->limited_by, "connections")) {
+        double mean = hdr_mean(u_latency);
+        double cap  = connections * (double) pipeline * 1e6 / mean;
+        uint64_t need = (uint64_t) ceil(rate * mean / 1e6 / pipeline * 1.2);
+        printf("  warning: target rate not reached. At the measured response time (mean %s),\n"
+               "  %"PRIu64" connections can carry at most ~%.0f req/s. Use -c %"PRIu64" or more,\n"
+               "  unless the server is already saturated.\n",
+               format_time_us(mean), connections, cap, MAX(need, connections + 1));
+    } else {
+        printf("  warning: target rate not reached. The server, or this client's CPU, could not\n"
+               "  keep up. Latency includes the time requests waited behind the schedule.\n");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,9 +1640,9 @@ static int write_hist(const char *path, const char *url, hist_meta *m, uint64_t 
     errors *e = &m->errors;
     fprintf(f, "wperfk-hist 1\nurl %s\nrate %"PRIu64"\nthreads %"PRIu64"\nconnections %"PRIu64"\n"
                "runtime_us %"PRIu64"\nrequests %"PRIu64"\nbytes %"PRIu64"\n"
-               "errors %u %u %u %u %u %u\n",
+               "errors %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\n",
             url, m->rate, m->threads, m->connections, m->runtime_us, m->requests, m->bytes,
-            e->connect, e->read, e->write, e->timeout, e->status, e->mismatch);
+            e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, m->lag_max_us);
     for (int s = 0; s < 600; s++) {
         if (codes[s]) fprintf(f, "status %d %"PRIu64"\n", s, codes[s]);
     }
@@ -1587,9 +1679,23 @@ static int read_hist_counts(FILE *f, const char *path, char *line, struct hdr_hi
 static int merge_main(int argc, char **argv) {
     bool json = false;
     int first = 1;
-    if (argc > 1 && !strcmp(argv[1], "--json")) { json = true; first = 2; }
-    if (first >= argc) {
-        fprintf(stderr, "Usage: wperfk merge [--json] <hist files from --hist-out...>\n");
+    while (first < argc && !strncmp(argv[first], "--", 2)) {
+        char *a = argv[first];
+        if (!strcmp(a, "--json")) {
+            json = true;
+            first++;
+        } else if (!strncmp(a, "--threshold=", 12)) {
+            if (threshold_add(a + 12)) return 1;
+            first++;
+        } else if (!strcmp(a, "--threshold") && first + 1 < argc) {
+            if (threshold_add(argv[first + 1])) return 1;
+            first += 2;
+        } else {
+            break;
+        }
+    }
+    if (first >= argc || !strncmp(argv[first], "--", 2)) {
+        fprintf(stderr, "Usage: wperfk merge [--json] [--threshold E]... <hist files from --hist-out...>\n");
         return 1;
     }
 
@@ -1626,6 +1732,7 @@ static int merge_main(int argc, char **argv) {
             else if (sscanf(line, "runtime_us %"SCNu64, &m.runtime_us) == 1) ;
             else if (sscanf(line, "requests %"SCNu64, &m.requests) == 1) ;
             else if (sscanf(line, "bytes %"SCNu64, &m.bytes) == 1) ;
+            else if (sscanf(line, "schedule_lag_max_us %"SCNu64, &m.lag_max_us) == 1) ;
             else if (sscanf(line, "errors %u %u %u %u %u %u", &e->connect, &e->read, &e->write,
                             &e->timeout, &e->status, &e->mismatch) == 6) ;
             else if (sscanf(line, "status %d %"SCNu64, &code, &count) == 2 && code > 0 && code < 600)
@@ -1644,6 +1751,7 @@ static int merge_main(int argc, char **argv) {
         total.requests    += m.requests;
         total.bytes       += m.bytes;
         total.runtime_us   = MAX(total.runtime_us, m.runtime_us); // runs are concurrent
+        total.lag_max_us   = MAX(total.lag_max_us, m.lag_max_us);
         total.errors.connect  += e->connect;
         total.errors.read     += e->read;
         total.errors.write    += e->write;
@@ -1651,6 +1759,22 @@ static int merge_main(int argc, char **argv) {
         total.errors.status   += e->status;
         total.errors.mismatch += e->mismatch;
     }
+
+    // Every node's rate counts only when every node ran with -R.
+    double runtime_s = total.runtime_us / 1e6;
+    rate_report rr = make_rate_report(total.rate, total.requests, total.runtime_us, total.lag_max_us,
+                                      u_latency, total.connections, 0);
+    if (threshold_needs_rate() && !total.rate) {
+        fprintf(stderr, "--threshold on achieved or lag needs results recorded with -R\n");
+        return 1;
+    }
+    run_result result = {
+        .latency = latency, .requests = total.requests,
+        .rps = runtime_s > 0 ? total.requests / runtime_s : 0.0,
+        .errors = total.errors, .rate_mode = total.rate > 0,
+        .achieved_pct = rr.achieved_pct, .lag_max_us = rr.lag_max_us,
+    };
+    bool thresholds_ok = thresholds_check(&result);
 
     FILE *out = stdout;
     if (json) {
@@ -1661,11 +1785,10 @@ static int merge_main(int argc, char **argv) {
         cfg.duration_set = true;
         stopped_by = STOP_MERGED;
         print_json(out, url, total.runtime_us, total.requests, total.bytes, &total.errors,
-                   latency, u_latency, codes);
-        return 0;
+                   latency, u_latency, codes, &rr);
+        return thresholds_ok ? 0 : 4;
     }
 
-    double runtime_s = total.runtime_us / 1e6;
     printf("Merged %d results for %s\n", argc - first, url);
     printf("  %"PRIu64" threads and %"PRIu64" connections in total\n", total.threads, total.connections);
     print_hdr_latency(latency, "Recorded Latency");
@@ -1681,7 +1804,9 @@ static int merge_main(int argc, char **argv) {
     if (e->mismatch) printf("  Unexpected responses (--expect-*): %u\n", e->mismatch);
     printf("Requests/sec: %9.2f\n", runtime_s > 0 ? total.requests / runtime_s : 0.0);
     printf("Transfer/sec: %10sB\n", format_binary(runtime_s > 0 ? total.bytes / runtime_s : 0));
-    return 0;
+    if (total.rate) print_rate_report(&rr, total.rate, u_latency, total.connections, 0);
+    thresholds_print(stdout);
+    return thresholds_ok ? 0 : 4;
 }
 
 // --prometheus: live counters (unlocked reads: approximate while running;

@@ -24,6 +24,7 @@
 #include "stats.h"
 #include "units.h"
 #include "zmalloc.h"
+#include "thresholds.h"
 
 struct config;
 
@@ -51,9 +52,16 @@ static uint64_t time_us();
 static int read_file(const char *, char **, size_t *);
 
 typedef struct {
-    uint64_t runtime_us, requests, bytes, rate, threads, connections;
+    uint64_t runtime_us, requests, bytes, rate, threads, connections, lag_max_us;
     errors errors;
 } hist_meta;
+
+// -R only: how close the run came to the target rate.
+typedef struct {
+    double      achieved_pct;
+    uint64_t    lag_max_us;
+    const char *limited_by;   // "none", "connections" or "unknown"
+} rate_report;
 
 static int merge_main(int, char **);
 static bool contains(const char *, size_t, const char *);
@@ -75,6 +83,11 @@ static void print_stats(char *, stats *, char *(*)(long double));
 static void print_stats_latency(stats *);
 static void print_hdr_latency(struct hdr_histogram*, const char*);
 static void print_json(FILE *, char *, uint64_t, uint64_t, uint64_t, errors *,
-                       struct hdr_histogram *, struct hdr_histogram *, uint64_t *);
+                       struct hdr_histogram *, struct hdr_histogram *, uint64_t *,
+                       const rate_report *);
+static rate_report make_rate_report(uint64_t, uint64_t, uint64_t, uint64_t,
+                                    struct hdr_histogram *, uint64_t, uint64_t);
+static void print_rate_report(const rate_report *, uint64_t, struct hdr_histogram *,
+                              uint64_t, uint64_t);
 
 #endif /* MAIN_H */

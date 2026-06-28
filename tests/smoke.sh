@@ -157,6 +157,24 @@ expect har              "d['requests']>0 and set(d['status_codes'])=={'200'}" -t
 if hits | $PY -c "import json,sys; h=json.load(sys.stdin); a,b=h.get('GET /har-get',0),h.get('POST /expect-post',0); sys.exit(0 if a>0 and b>0 and abs(a-b)<=4 else 1)"
 then echo "ok   har-round-robin"; else echo "FAIL har-round-robin"; hits; fail=1; fi
 
+# P12: --threshold (exit 4) and target-rate reporting
+expect threshold-pass   "rc==0 and d['thresholds']['passed'] and len(d['thresholds']['results'])==4" \
+       -t1 -c2 -d2s -R50 --threshold 'p99<5s,errors<1%' --threshold 'rps>=10' --threshold 'achieved>=80%' $B
+expect threshold-fail   "rc==4 and not d['thresholds']['passed'] and d['thresholds']['results'][0]['actual']>0" \
+       -t1 -c2 -d1s --threshold 'p50<1us' $B
+# 2 connections x 50 ms responses carry ~40 req/s: well short of 200, and the cause is named
+expect rate-not-reached "rc==4 and d['rate_limited_by']=='connections' and d['rate_achieved_pct']<50 and d['schedule_lag_max_us']>100000" \
+       -t1 -c2 -d2s -R200 --threshold 'achieved>=95%' $B/slow
+expect closed-no-rate   "rc==0 and d['rate_achieved_pct'] is None and d['thresholds']=={'passed':True,'results':[]}" -t1 -c2 -d1s $B
+for bad in 'p99<<1' 'foo<1' 'p99<1min' 'achieved>90'; do   # the last needs -R
+  "$BIN" -t1 -c2 -d1s --threshold "$bad" $B >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 1 ]; then echo "ok   threshold-invalid $bad"; else echo "FAIL threshold-invalid $bad rc=$rc"; fail=1; fi
+done
+"$BIN" merge --threshold 'requests>0' "$tmp/a.hist" "$tmp/b.hist" >/dev/null 2>&1; r1=$?
+"$BIN" merge --json --threshold 'requests<1' "$tmp/a.hist" "$tmp/b.hist" >"$tmp/m.json" 2>&1; r2=$?
+if [ $r1 -eq 0 ] && [ $r2 -eq 4 ] && grep -q '"passed":false' "$tmp/m.json"; then echo "ok   merge-threshold"
+else echo "FAIL merge-threshold rc=$r1/$r2"; cat "$tmp/m.json"; fail=1; fi
+
 PROM=18990
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!
 sleep 1.5

@@ -52,7 +52,9 @@
 #define OPT_RESOLVE   272
 #define OPT_UNIX      273
 #define OPT_PROMETHEUS 274
+#define OPT_THRESHOLD  275
 #define LIMITS_INTERVAL_MS 100
+#define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
 
 typedef struct {
     pthread_t thread;
@@ -74,6 +76,7 @@ typedef struct {
     errors errors;
     uint64_t status_codes[600];
     uint64_t errors_reported;
+    uint64_t lag_max;    // -R: worst delay of a send behind its schedule (us)
     bool warming;
     struct connection *cs;
 } thread;
