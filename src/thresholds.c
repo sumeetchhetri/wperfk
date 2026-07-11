@@ -35,8 +35,9 @@ typedef struct {
 static threshold list[MAX_THRESHOLDS];
 static int count;
 
-static int invalid(const char *expr, const char *why) {
+static int invalid(char *expr, const char *why, bool owned) {
     fprintf(stderr, "invalid --threshold '%s': %s\n", expr, why);
+    if (owned) free(expr);
     return -1;
 }
 
@@ -44,16 +45,16 @@ static int parse_one(char *expr) {
     while (isspace((unsigned char) *expr)) expr++;
     char *end = expr + strlen(expr);
     while (end > expr && isspace((unsigned char) end[-1])) *--end = '\0';
-    if (!*expr) return invalid(expr, "empty expression");
-    if (count == MAX_THRESHOLDS) return invalid(expr, "too many thresholds");
+    if (!*expr) return invalid(expr, "empty expression", false);
+    if (count == MAX_THRESHOLDS) return invalid(expr, "too many thresholds", false);
 
     threshold t = { .expr = strdup(expr), .actual = NAN };
     char *p = expr;
     size_t n = strcspn(p, "<>");
-    if (!p[n]) return invalid(t.expr, "expected <, <=, > or >=");
+    if (!p[n]) return invalid(t.expr, "expected <, <=, > or >=", true);
 
     char name[32];
-    if (n == 0 || n >= sizeof(name)) return invalid(t.expr, "unknown metric");
+    if (n == 0 || n >= sizeof(name)) return invalid(t.expr, "unknown metric", true);
     memcpy(name, p, n);
     name[n] = '\0';
     while (n > 0 && isspace((unsigned char) name[n - 1])) name[--n] = '\0';
@@ -62,7 +63,7 @@ static int parse_one(char *expr) {
         for (char *q = name; *q; q++) if (*q == '_') *q = '.';
         char *e;
         t.pct = strtod(name + 1, &e);
-        if (*e || t.pct <= 0 || t.pct > 100) return invalid(t.expr, "percentile must be p0 < N <= p100");
+        if (*e || t.pct <= 0 || t.pct > 100) return invalid(t.expr, "percentile must be p0 < N <= p100", true);
         t.metric = M_PCT;
     }
     else if (!strcmp(name, "mean"))     t.metric = M_MEAN;
@@ -74,7 +75,7 @@ static int parse_one(char *expr) {
     else if (!strcmp(name, "requests")) t.metric = M_REQUESTS;
     else if (!strcmp(name, "errors"))   t.metric = M_ERRORS;
     else if (!strcmp(name, "achieved")) t.metric = M_ACHIEVED;
-    else return invalid(t.expr, "unknown metric (p<N>, mean, min, max, stdev, lag, rps, requests, errors, achieved)");
+    else return invalid(t.expr, "unknown metric (p<N>, mean, min, max, stdev, lag, rps, requests, errors, achieved)", true);
 
     p += strcspn(p, "<>");
     if      (!strncmp(p, "<=", 2)) { t.op = OP_LE; p += 2; }
@@ -85,7 +86,7 @@ static int parse_one(char *expr) {
 
     char *unit;
     double v = strtod(p, &unit);
-    if (unit == p || !isfinite(v) || v < 0) return invalid(t.expr, "expected a non-negative number");
+    if (unit == p || !isfinite(v) || v < 0) return invalid(t.expr, "expected a non-negative number", true);
     while (isspace((unsigned char) *unit)) unit++;
 
     switch (t.metric) {
@@ -93,21 +94,21 @@ static int parse_one(char *expr) {
             t.kind = K_TIME;
             if      (!*unit || !strcmp(unit, "ms")) v *= 1000;
             else if (!strcmp(unit, "s"))            v *= 1000000;
-            else if (strcmp(unit, "us"))            return invalid(t.expr, "time unit must be us, ms or s");
+            else if (strcmp(unit, "us"))            return invalid(t.expr, "time unit must be us, ms or s", true);
             break;
         case M_RPS: case M_REQUESTS:
             t.kind = K_COUNT;
             if      (!strcmp(unit, "k")) v *= 1e3;
             else if (!strcmp(unit, "M")) v *= 1e6;
-            else if (*unit)              return invalid(t.expr, "unit must be k or M");
+            else if (*unit)              return invalid(t.expr, "unit must be k or M", true);
             break;
         case M_ERRORS:
             t.kind = !strcmp(unit, "%") ? K_PCT : K_COUNT;
-            if (*unit && t.kind != K_PCT) return invalid(t.expr, "use a count or a percentage");
+            if (*unit && t.kind != K_PCT) return invalid(t.expr, "use a count or a percentage", true);
             break;
         case M_ACHIEVED:
             t.kind = K_PCT;
-            if (*unit && strcmp(unit, "%")) return invalid(t.expr, "use a percentage of the -R rate");
+            if (*unit && strcmp(unit, "%")) return invalid(t.expr, "use a percentage of the -R rate", true);
             break;
     }
     t.limit = v;
@@ -130,6 +131,11 @@ int threshold_add(const char *spec) {
 
 int threshold_count(void) {
     return count;
+}
+
+void threshold_reset(void) {
+    for (int i = 0; i < count; i++) free(list[i].expr);
+    count = 0;
 }
 
 bool threshold_needs_rate(void) {

@@ -1327,7 +1327,7 @@ static int scan_rate(char *s, uint64_t *rate) {
     if (per <= 0) return -1;
 
     double r = n / (per * scale);
-    if (r < 1) return -1;
+    if (!(r >= 1 && r <= 1e12)) return -1;   // also rejects NaN; keeps the cast defined
     *rate = (uint64_t) (r + 0.5);
     return 0;
 }
@@ -1564,6 +1564,7 @@ static int apply_resolve(char *spec, char *host, char *service, char *schema,
     char *addr = port ? strchr(port + 1, ':') : NULL;
     if (!port || !addr || !addr[1]) {
         fprintf(stderr, "invalid --resolve %s (expected HOST:PORT:ADDRESS)\n", spec);
+        free(s);
         return 1;
     }
     *port++ = '\0';
@@ -1577,6 +1578,7 @@ static int apply_resolve(char *spec, char *host, char *service, char *schema,
                      : (!strncmp(schema, "https", 5) ? "443" : "80");
     if (strcasecmp(s, host) || strcmp(port, want)) {
         fprintf(stderr, "warning: --resolve %s ignored, target is %s:%s\n", spec, host, want);
+        free(s);
         return 0;
     }
     *chost    = addr;
@@ -1665,7 +1667,10 @@ static int read_hist_counts(FILE *f, const char *path, char *line, struct hdr_hi
     while (fgets(buf, sizeof(buf), f) && strncmp(buf, "end", 3)) {
         int idx;
         int64_t count;
-        if (sscanf(buf, "%d %"SCNd64, &idx, &count) != 2 || idx < 0 || idx >= len || count < 0) {
+        // Near 2^50 HdrHistogram's (double) percentile iteration stops advancing
+        // and printing never ends. Cap at 2^48 (~2.8e14: a year at 10M req/s).
+        if (sscanf(buf, "%d %"SCNd64, &idx, &count) != 2 || idx < 0 || idx >= len || count < 0 ||
+            count > HIST_MAX_TOTAL - h->total_count) {
             fprintf(stderr, "%s: bad histogram line: %s", path, buf);
             return -1;
         }
@@ -1699,9 +1704,13 @@ static int merge_main(int argc, char **argv) {
         return 1;
     }
 
-    struct hdr_histogram *latency, *u_latency;
-    hdr_init(1, MAX_LATENCY, 3, &latency);
-    hdr_init(1, MAX_LATENCY, 3, &u_latency);
+    static struct hdr_histogram *latency, *u_latency;   // reused: merge may run more than once (tests)
+    if (!latency) {
+        hdr_init(1, MAX_LATENCY, 3, &latency);
+        hdr_init(1, MAX_LATENCY, 3, &u_latency);
+    }
+    hdr_reset(latency);
+    hdr_reset(u_latency);
     hist_meta total = { 0 };
     uint64_t codes[600] = { 0 };
     char url[4096] = "", line[4096];
@@ -1714,6 +1723,7 @@ static int merge_main(int argc, char **argv) {
         }
         if (!fgets(line, sizeof(line), f) || strncmp(line, "wperfk-hist 1", 13)) {
             fprintf(stderr, "%s: not a wperfk --hist-out file\n", argv[i]);
+            fclose(f);
             return 1;
         }
         hist_meta m = { 0 };

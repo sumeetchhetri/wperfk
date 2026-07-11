@@ -70,6 +70,7 @@ static int scan_units(char *s, uint64_t *n, units *m) {
         if (m->units[i] == NULL) return -1;
     }
 
+    if (scale && base > UINT64_MAX / scale) return -1;   // 2^64k would wrap
     *n = base * scale;
     return 0;
 }

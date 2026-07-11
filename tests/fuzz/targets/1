@@ -1,0 +1,5 @@
+GET http://api.test:8080/a
+X-A: 1
+
+POST http://api.test:8080/b
+Content-Type: text/plain

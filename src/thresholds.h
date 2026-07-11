@@ -21,6 +21,7 @@ typedef struct {
 
 int  threshold_add(const char *spec);   // 0 ok; -1 invalid (reason on stderr)
 int  threshold_count(void);
+void threshold_reset(void);             // forget all (tests)
 bool threshold_needs_rate(void);        // an achieved/lag threshold is defined
 bool thresholds_check(const run_result *r);   // true when all pass (or none defined)
 void thresholds_print(FILE *out);

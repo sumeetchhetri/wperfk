@@ -175,6 +175,19 @@ done
 if [ $r1 -eq 0 ] && [ $r2 -eq 4 ] && grep -q '"passed":false' "$tmp/m.json"; then echo "ok   merge-threshold"
 else echo "FAIL merge-threshold rc=$r1/$r2"; cat "$tmp/m.json"; fail=1; fi
 
+# P13: prove the coordinated-omission correction. One connection, 100 req/s for 4 s;
+# the server freezes once for 1 s. ~100 requests were due during the freeze, so the
+# corrected p99 must be close to 1 s and p90 well above 0.3 s. Measured from when
+# each request was actually sent (uncorrected, and wrk's closed loop), only one
+# request saw the freeze, so p99 stays low: that gap is coordinated omission.
+reset() { $PY -c "import urllib.request as u;u.urlopen('http://127.0.0.1:$HTTP/__reset')"; }
+reset
+expect co-corrected     "d['latency']['p99']>=800000 and d['latency']['p90']>=300000 and d['latency_uncorrected']['p99']<300000 and d['latency_uncorrected']['max']>=900000" \
+       -t1 -c1 -d4s -R100 $B/stall
+reset
+expect co-closed-loop   "d['mode']=='closed' and d['latency']['max']>=900000 and d['latency']['p99']<300000" \
+       -t1 -c1 -d4s $B/stall
+
 PROM=18990
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!
 sleep 1.5

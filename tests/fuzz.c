@@ -1,0 +1,98 @@
+// libFuzzer targets for the parsers that read user input: `make fuzz`, then
+// tests/fuzz.sh. One target per build, chosen with -DFUZZ_TARGET=FUZZ_<name>:
+//   threshold  --threshold expressions
+//   args       -R rates, -d/-c units, --expect-status, --resolve
+//   hist       --hist-out files read by `wperfk merge`
+//   targets    --targets files: vegeta format and HAR (the Lua parsers)
+
+#define FUZZ_threshold 1
+#define FUZZ_args      2
+#define FUZZ_hist      3
+#define FUZZ_targets   4
+
+#define main wperfk_main
+#include "../src/wrk.c"
+#undef main
+#include "../src/thresholds.c"
+#include "../src/units.c"
+
+static char *cstr(const uint8_t *data, size_t size) {
+    char *s = malloc(size + 1);
+    memcpy(s, data, size);
+    s[size] = '\0';
+    return s;
+}
+
+#if FUZZ_TARGET == FUZZ_hist || FUZZ_TARGET == FUZZ_targets
+static char path[64];
+
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    (void) argc; (void) argv;
+    snprintf(path, sizeof(path), "/tmp/wperfk-fuzz-%d", (int) getpid());
+    return 0;
+}
+
+static void write_input(const uint8_t *data, size_t size) {
+    FILE *f = fopen(path, "wb");
+    fwrite(data, 1, size, f);
+    fclose(f);
+}
+#endif
+
+int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
+#if FUZZ_TARGET == FUZZ_threshold
+    char *s = cstr(data, size);
+    threshold_reset();
+    if (!threshold_add(s)) {
+        int64_t v[] = { 1, 1000, 250000 };
+        struct hdr_histogram *h;
+        hdr_init(1, MAX_LATENCY, 3, &h);
+        for (int i = 0; i < 3; i++) hdr_record_value(h, v[i]);
+        run_result r = { .latency = h, .requests = 3, .rps = 1.5, .rate_mode = true,
+                         .achieved_pct = 99, .lag_max_us = 10, .errors = { .read = 1 } };
+        thresholds_check(&r);
+        free(h);
+    }
+    threshold_reset();
+    free(s);
+
+#elif FUZZ_TARGET == FUZZ_args
+    // The input is split on the first byte value into: rate, time, metric, status, resolve.
+    char *s = cstr(data, size), *part[5] = { 0 }, *p = s;
+    for (int i = 0; i < 5; i++) {
+        part[i] = p;
+        char *nl = p ? strchr(p, '\n') : NULL;
+        if (nl) *nl++ = '\0';
+        p = nl;
+        if (!p) break;
+    }
+    uint64_t n;
+    bool allowed[600] = { 0 };
+    char *h = NULL, *svc = NULL;
+    if (part[0]) scan_rate(part[0], &n);
+    if (part[1]) scan_time(part[1], &n);
+    if (part[2]) scan_metric(part[2], &n);
+    if (part[3]) parse_expect_status(part[3], allowed);
+    if (part[4]) apply_resolve(part[4], "api.test", "8080", "http", &h, &svc);
+    free(s);
+
+#elif FUZZ_TARGET == FUZZ_hist
+    write_input(data, size);
+    char *argv[] = { "merge", path, NULL };
+    merge_main(2, argv);   // its histograms are not freed: it runs once per process
+
+#elif FUZZ_TARGET == FUZZ_targets
+    write_input(data, size);
+    char *headers[] = { NULL };
+    lua_State *L = script_create(NULL, "http://api.test:8080/", headers);
+    (void) luaL_dostring(L, "wrk.fail = function(m) error(m, 0) end io.stderr = io.open('/dev/null', 'w')");
+    lua_getglobal(L, "wrk");
+    lua_getfield(L, -1, "load_targets");
+    lua_pushstring(L, path);
+    (void) lua_pcall(L, 1, 1, 0);   // Lua errors are expected; crashes and hangs are not
+    lua_close(L);
+#else
+#error "set -DFUZZ_TARGET=FUZZ_<threshold|args|hist|targets>"
+#endif
+    return 0;
+}

@@ -1,0 +1,318 @@
+// Unit tests: `make check`. wrk.c is compiled in (main renamed) so its static
+// helpers can be tested without exporting them; link with every other object.
+
+#define main wperfk_main
+#include "../src/wrk.c"
+#undef main
+
+static int failures, checks;
+
+// Results go to stdout; stderr carries the (expected) messages of rejected inputs.
+#define CHECK(cond) do { checks++; if (!(cond)) { failures++; \
+    printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); fflush(stdout); } } while (0)
+
+static int rate(const char *s, uint64_t *r) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", s);   // scan_rate writes into its argument
+    return scan_rate(buf, r);
+}
+
+static void test_scan_rate(void) {
+    uint64_t r = 0;
+    CHECK(!rate("2000", &r) && r == 2000);
+    CHECK(!rate("1k", &r) && r == 1000);
+    CHECK(!rate("50/1s", &r) && r == 50);
+    CHECK(!rate("50/s", &r) && r == 50);
+    CHECK(!rate("3000/1m", &r) && r == 50);
+    CHECK(!rate("5/100ms", &r) && r == 50);
+    CHECK(!rate("7200/2h", &r) && r == 1);
+    CHECK(!rate("100/1.5s", &r) && r == 67);
+    CHECK(rate("0", &r));
+    CHECK(rate("1/2s", &r));      // below 1 req/s
+    CHECK(rate("10/0s", &r));
+    CHECK(rate("10/1d", &r));
+    CHECK(rate("x/1s", &r));
+    CHECK(rate("", &r));
+    CHECK(rate("99999999999999999999/1ms", &r));   // fuzz: double -> uint64 overflow (UB)
+    CHECK(rate("1000000000000001", &r) == 0 && r == 1000000000000001ULL);
+}
+
+static int scan(int (*fn)(char *, uint64_t *), const char *s, uint64_t *n) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%s", s);
+    return fn(buf, n);
+}
+
+static void test_scan_units(void) {
+    uint64_t n = 0;
+    CHECK(!scan(scan_time, "2", &n) && n == 2);
+    CHECK(!scan(scan_time, "2s", &n) && n == 2);
+    CHECK(!scan(scan_time, "2m", &n) && n == 120);
+    CHECK(!scan(scan_time, "1h", &n) && n == 3600);
+    CHECK(scan(scan_time, "2x", &n));
+    CHECK(scan(scan_time, "s", &n));
+    CHECK(!scan(scan_metric, "10", &n) && n == 10);
+    CHECK(!scan(scan_metric, "1k", &n) && n == 1000);
+    CHECK(!scan(scan_metric, "2M", &n) && n == 2000000);
+    CHECK(scan(scan_metric, "1q", &n));
+    CHECK(scan(scan_metric, "18446744073709551615k", &n));    // would wrap
+    CHECK(scan(scan_time, "307445734561825861h", &n));
+}
+
+static void test_expect_status(void) {
+    bool a[600];
+    char spec[64];
+#define EXPECT(s) (memset(a, 0, sizeof(a)), snprintf(spec, sizeof(spec), "%s", s), parse_expect_status(spec, a))
+    CHECK(!EXPECT("200,204") && a[200] && a[204] && !a[201]);
+    CHECK(!EXPECT("2xx,304") && a[200] && a[299] && a[304] && !a[300] && !a[404]);
+    CHECK(!EXPECT("5XX") && a[500] && a[599]);
+    CHECK(EXPECT("99"));
+    CHECK(EXPECT("600"));
+    CHECK(EXPECT("6xx"));
+    CHECK(EXPECT("0xx"));
+    CHECK(EXPECT("20a"));
+#undef EXPECT
+}
+
+static void test_resolve(void) {
+    char *h = NULL, *s = NULL;
+    CHECK(!apply_resolve("api.test:80:10.0.0.1", "api.test", "http", "http", &h, &s) &&
+          h && !strcmp(h, "10.0.0.1") && !strcmp(s, "80"));
+    h = s = NULL;
+    CHECK(!apply_resolve("api.test:8443:[::1]", "API.test", "8443", "https", &h, &s) &&
+          h && !strcmp(h, "::1") && !strcmp(s, "8443"));
+    h = s = NULL;
+    CHECK(!apply_resolve("other:80:10.0.0.1", "api.test", "http", "http", &h, &s) && !h);  // ignored
+    CHECK(apply_resolve("api.test:80", "api.test", "http", "http", &h, &s));
+    CHECK(apply_resolve("api.test:80:", "api.test", "http", "http", &h, &s));
+}
+
+static struct hdr_histogram *hist(const int64_t *values, size_t n) {
+    struct hdr_histogram *h;
+    hdr_init(1, MAX_LATENCY, 3, &h);
+    for (size_t i = 0; i < n; i++) hdr_record_value(h, values[i]);
+    return h;
+}
+
+static bool thresholds_pass(const char *spec, const run_result *r) {
+    threshold_reset();
+    if (threshold_add(spec)) return false;
+    return thresholds_check(r);
+}
+
+static void test_thresholds(void) {
+    int64_t v[100];
+    for (int i = 0; i < 100; i++) v[i] = (i + 1) * 1000;   // 1..100 ms
+    run_result r = { .latency = hist(v, 100), .requests = 100, .rps = 50,
+                     .errors = { .status = 1 } };
+
+    CHECK(thresholds_pass("p50<=50.1ms", &r));   // HdrHistogram: top of the 50 ms bucket
+    CHECK(!thresholds_pass("p50<49ms", &r));
+    CHECK(thresholds_pass("p99<101ms,max<=100.1ms", &r));
+    CHECK(thresholds_pass("p99.9 < 0.2s", &r));
+    CHECK(thresholds_pass("p99_9<200000us", &r));
+    CHECK(thresholds_pass("mean>50,min>=1", &r));          // bare numbers are ms
+    CHECK(thresholds_pass("rps>=50,requests>99", &r));
+    CHECK(!thresholds_pass("rps>1k", &r));
+    CHECK(thresholds_pass("errors<=1", &r));
+    CHECK(thresholds_pass("errors<1.01%", &r));            // 1 of 100
+    CHECK(!thresholds_pass("errors<1%", &r));
+    CHECK(thresholds_pass("stdev<30ms", &r));
+
+    // achieved / lag without -R data: n/a, which fails
+    CHECK(!thresholds_pass("achieved>=0%", &r));
+    r.rate_mode = true; r.achieved_pct = 97.5; r.lag_max_us = 1500;
+    CHECK(thresholds_pass("achieved>=95%,lag<2ms", &r));
+    CHECK(!thresholds_pass("achieved>98", &r));
+
+    // no responses: latency thresholds fail, errors % is 100
+    run_result none = { .latency = hist(NULL, 0), .errors = { .connect = 3 } };
+    CHECK(!thresholds_pass("p99<1s", &none));
+    CHECK(thresholds_pass("errors>=100%", &none));
+    CHECK(thresholds_pass("requests<1", &none));
+
+    // invalid expressions
+    const char *bad[] = { "", "p99", "p99<", "p99<<1", "p0<1", "p101<1", "foo<1", "p99<1min",
+                          "rps<1x", "errors<1ms", "achieved>9s", "p99<-1", "p99<nan", "p99<1,", NULL };
+    for (const char **b = bad; *b; b++) {
+        threshold_reset();
+        int rc = threshold_add(*b);
+        if (!rc) printf("accepted bad threshold '%s'\n", *b);
+        CHECK(rc);
+    }
+    threshold_reset();
+    CHECK(!threshold_add("p99<1s") && !threshold_needs_rate());
+    CHECK(!threshold_add("lag<1s") && threshold_needs_rate());
+    threshold_reset();
+}
+
+static void test_rate_report(void) {
+    int64_t fast[] = { 1000, 1000, 1000 }, slow[] = { 50000, 50000, 50000 };
+    struct hdr_histogram *f = hist(fast, 3), *s = hist(slow, 3);
+    rate_report rr = make_rate_report(100, 200, 2000000, 10, f, 4, 1);
+    CHECK(rr.achieved_pct > 99.9 && rr.achieved_pct < 100.1 && !strcmp(rr.limited_by, "none"));
+    rr = make_rate_report(200, 80, 2000000, 10, s, 2, 1);    // 2 x 50 ms carry 40 req/s
+    CHECK(rr.achieved_pct > 19.9 && rr.achieved_pct < 20.1 && !strcmp(rr.limited_by, "connections"));
+    rr = make_rate_report(200, 80, 2000000, 10, s, 2, 8);    // pipelining lifts the cap to 320
+    CHECK(!strcmp(rr.limited_by, "unknown"));
+    rr = make_rate_report(200, 80, 2000000, 10, f, 2, 1);    // connections could carry 2000
+    CHECK(!strcmp(rr.limited_by, "unknown"));
+    rr = make_rate_report(200, 80, 2000000, 10, s, 2, 0);    // merged results: cause unknown
+    CHECK(!strcmp(rr.limited_by, "unknown"));
+    rr = make_rate_report(0, 80, 2000000, 10, s, 2, 1);      // closed loop
+    CHECK(!strcmp(rr.limited_by, "none"));
+}
+
+static FILE *open_hist_section(const char *path, char *line, size_t len, const char *section) {
+    FILE *f = fopen(path, "r");
+    while (f && fgets(line, (int) len, f)) {
+        if (!strncmp(line, section, strlen(section))) return f;
+    }
+    if (f) fclose(f);
+    return NULL;
+}
+
+static void write_file(const char *path, const char *data) {
+    FILE *f = fopen(path, "w");
+    fputs(data, f);
+    fclose(f);
+}
+
+static void test_hist_files(const char *dir) {
+    char path[512], line[4096];
+    snprintf(path, sizeof(path), "%s/a.hist", dir);
+
+    int64_t v[] = { 1, 999, 1000, 123456, 5000000, MAX_LATENCY };
+    struct hdr_histogram *h = hist(v, 6), *u = hist(v, 3);
+    uint64_t codes[600] = { 0 };
+    codes[200] = 5; codes[503] = 1;
+    hist_meta m = { .runtime_us = 2000000, .requests = 6, .bytes = 600, .rate = 3,
+                    .threads = 1, .connections = 2, .lag_max_us = 777, .errors = { .read = 2 } };
+    CHECK(!write_hist(path, "http://x/", &m, codes, h, u));
+
+    struct hdr_histogram *back;
+    hdr_init(1, MAX_LATENCY, 3, &back);
+    FILE *f = open_hist_section(path, line, sizeof(line), "hist latency ");
+    CHECK(f && !read_hist_counts(f, path, line, back));
+    if (f) fclose(f);
+    CHECK(back->total_count == 6);
+    CHECK(hdr_max(back) == hdr_max(h) && hdr_min(back) == hdr_min(h));
+    CHECK(hdr_value_at_percentile(back, 50) == hdr_value_at_percentile(h, 50));
+
+    // corrupt sections are rejected, never written out of bounds
+    const char *bad[] = {
+        "hist latency 1 1 3 %d\n-1 5\nend\n",                    // wrong range
+        "hist latency 1 86400000000 3 %d\n-1 5\nend\n",           // negative index
+        "hist latency 1 86400000000 3 %d\n999999999 5\nend\n",    // index past the end
+        "hist latency 1 86400000000 3 %d\n3 -5\nend\n",           // negative count
+        "hist latency 1 86400000000 3 %d\n3 9223372036854775807\n3 1\nend\n", // overflow
+        "hist latency 1 86400000000 3 %d\n3 281474976710656\n4 1\nend\n",      // fuzz: past 2^48 printing hangs
+        "hist latency 1 86400000000 3 %d\nnot numbers\nend\n",
+        NULL };
+    for (const char **b = bad; *b; b++) {
+        char data[512];
+        snprintf(data, sizeof(data), *b, back->counts_len);
+        snprintf(path, sizeof(path), "%s/bad.hist", dir);
+        write_file(path, data);
+        struct hdr_histogram *t;
+        hdr_init(1, MAX_LATENCY, 3, &t);
+        f = open_hist_section(path, line, sizeof(line), "hist latency ");
+        int rc = f ? read_hist_counts(f, path, line, t) : -1;
+        if (!rc) printf("accepted bad histogram: %s", data);
+        CHECK(rc);
+        if (f) fclose(f);
+        free(t);   // one block: see hdr_init
+    }
+}
+
+// Lua side: targets and HAR parsing. wrk.fail() exits the process, so make it raise.
+static int load_targets(const char *dir, const char *name, const char *data, int *count,
+                        char *first, size_t first_len) {
+    char path[512], *headers[] = { "X-Default: d", NULL };
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    write_file(path, data);
+    lua_State *L = script_create(NULL, "http://api.test:8080/", headers);
+    (void) luaL_dostring(L, "wrk.fail = function(m) error(m, 0) end");
+    lua_getglobal(L, "wrk");
+    lua_getfield(L, -1, "load_targets");
+    lua_pushstring(L, path);
+    int rc = lua_pcall(L, 1, 1, 0);
+    if (!rc) {
+        *count = (int) lua_objlen(L, -1);
+        lua_rawgeti(L, -1, 1);
+        snprintf(first, first_len, "%s", lua_isstring(L, -1) ? lua_tostring(L, -1) : "");
+    }
+    lua_close(L);
+    return rc;
+}
+
+static void test_targets(const char *dir) {
+    int n = 0;
+    char first[1024];
+    CHECK(!load_targets(dir, "t1", "# comment\nGET http://api.test:8080/a?x=1\nX-A: 1\n\n"
+                        "POST http://API.test:8080/b\r\nContent-Type: text/plain\r\n\r\n", &n, first, sizeof(first)));
+    CHECK(n == 2 && !strncmp(first, "GET /a?x=1 HTTP/1.1\r\n", 21) && strstr(first, "X-A: 1") &&
+          strstr(first, "X-Default: d"));
+    CHECK(!load_targets(dir, "t2", "GET http://api.test:8080\n", &n, first, sizeof(first)) &&
+          n == 1 && !strncmp(first, "GET / HTTP/1.1", 14));
+    CHECK(load_targets(dir, "t3", "GET http://other:8080/\n", &n, first, sizeof(first)));      // origin
+    CHECK(load_targets(dir, "t4", "get http://api.test:8080/\n", &n, first, sizeof(first)));   // method
+    CHECK(load_targets(dir, "t5", "GET ftp://api.test:8080/\n", &n, first, sizeof(first)));
+    CHECK(load_targets(dir, "t6", "# only comments\n\n", &n, first, sizeof(first)));
+    CHECK(load_targets(dir, "t7", "GET http://api.test:8080/\nno colon here\n", &n, first, sizeof(first)));
+    CHECK(load_targets(dir, "t8", "GET http://api.test:8080/\n@/nonexistent/body\n", &n, first, sizeof(first)));
+
+    const char *har =
+        "{\"log\":{\"version\":\"1.2\",\"entries\":["
+        "{\"request\":{\"method\":\"POST\",\"url\":\"http://api.test:8080/p\\u00e9?q=1#frag\","
+        " \"headers\":[{\"name\":\":authority\",\"value\":\"x\"},{\"name\":\"Content-Length\",\"value\":\"9\"},"
+        "             {\"name\":\"X-H\",\"value\":\"v\"}],"
+        " \"postData\":{\"mimeType\":\"text/plain\",\"text\":\"body\"}}},"
+        "{\"request\":{\"method\":\"GET\",\"url\":\"https://cdn.test/skip.js\"}}]}}";
+    CHECK(!load_targets(dir, "h1.har", har, &n, first, sizeof(first)));
+    CHECK(n == 1 && !strncmp(first, "POST /p%C3%A9?q=1 HTTP/1.1\r\n", 28) && strstr(first, "X-H: v") &&
+          strstr(first, "Content-Length: 4") && !strstr(first, ":authority") && strstr(first, "\r\n\r\nbody"));
+    CHECK(load_targets(dir, "h2.har", "{\"log\":{}}", &n, first, sizeof(first)));
+    CHECK(load_targets(dir, "h3.har", "{\"log\":{\"entries\":[", &n, first, sizeof(first)));
+    CHECK(load_targets(dir, "h4.har", "{\"log\":{\"entries\":[]}}", &n, first, sizeof(first)));   // no targets
+    CHECK(load_targets(dir, "h5.har", "{\"a\":\"\\ud800\"}", &n, first, sizeof(first)));
+}
+
+// fuzz: merge used to allocate two histograms per call; it must also survive repeated runs
+static void test_merge_repeat(const char *dir) {
+    char path[512], *argv[] = { "merge", path, NULL };
+    snprintf(path, sizeof(path), "%s/a.hist", dir);
+#ifdef _WIN32
+    const char *null_dev = "NUL";
+#else
+    const char *null_dev = "/dev/null";
+#endif
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO), null_fd = open(null_dev, O_WRONLY);
+    dup2(null_fd, STDOUT_FILENO);
+    int rc = 0;
+    for (int i = 0; i < 50; i++) rc |= merge_main(2, argv);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    close(null_fd);
+    CHECK(rc == 0);
+    snprintf(path, sizeof(path), "%s/bad.hist", dir);
+    write_file(path, "not a histogram\n");
+    CHECK(merge_main(2, argv) == 1);
+}
+
+int main(int argc, char **argv) {
+    const char *dir = argc > 1 ? argv[1] : ".";
+    test_scan_rate();
+    test_scan_units();
+    test_expect_status();
+    test_resolve();
+    test_thresholds();
+    test_rate_report();
+    test_hist_files(dir);
+    test_merge_repeat(dir);
+    test_targets(dir);
+    printf("%d checks, %d failed\n", checks, failures);
+    return failures ? 1 : 0;
+}

@@ -269,7 +269,9 @@ make                      # macOS: needs `brew install openssl@3` (auto-detected
 make WITH_LUAJIT=/prefix  # optional: use an installed LuaJIT 2.1
 make WITH_OPENSSL=/prefix # optional: use a specific OpenSSL
 make STATIC=1 VERSION=x.y # release-style build (use Alpine/musl on Linux)
-tests/smoke.sh ./wperfk   # HTTP, HTTPS and every script in scripts/
+make check                # unit tests (parsers, thresholds, histogram files, targets/HAR)
+tests/smoke.sh ./wperfk   # end to end: HTTP, HTTPS, every script in scripts/, the CO correction
+make fuzz && tests/fuzz.sh 60   # libFuzzer + ASan/UBSan on every input parser (needs clang)
 ```
 
 On Windows, build in an [MSYS2](https://www.msys2.org) UCRT64 shell (CLANGARM64 on ARM64):
@@ -301,7 +303,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P6 | Unix sockets, HAR import, Prometheus exporter, llhttp in place of the archived `http_parser` | ✅ done |
 | P7–P11 | CI and release fixes found by the first real runs; every release asset verified on its own platform | ✅ done |
 | P12 | `--threshold` (exit 4, also on `merge`); target-rate achieved %, schedule lag and cause in `-R` mode | ✅ done |
-| P13 | Tests: a stalling server that proves the CO correction, unit tests for the parsers and merge, fuzzing | planned |
+| P13 | Tests: a stalling server that proves the CO correction, unit tests (`make check`), libFuzzer targets in CI; fixes for what fuzzing found | ✅ done |
 | P14 | Connection lifecycle: transparent reconnect, `--no-keepalive`, connect/TLS timing, `--source-ip` | planned |
 | P15 | `bench/` harness against wrk, oha, vegeta, k6; CI regression gate against wrk | planned |
 | P16 | Load shapes: `--stages` for rate and connections | planned |

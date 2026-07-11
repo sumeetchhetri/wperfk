@@ -133,12 +133,38 @@ $(ODIR)/llhttp.o: deps/llhttp/llhttp.c deps/llhttp/llhttp.h | $(ODIR)
 	@echo CC $<
 	@$(CC) $(CFLAGS) -w -c -o $@ $<
 
+# Unit tests (wrk.c is compiled into the test, so link every other object).
+UNIT_BIN := $(ODIR)/unit$(EXE)
+UNIT_OBJ := $(filter-out $(ODIR)/wrk.o,$(OBJ))
+
+$(UNIT_BIN): tests/unit.c src/wrk.c $(UNIT_OBJ)
+	@echo LINK $@
+	@$(CC) $(CFLAGS) $(LDFLAGS) -o $@ tests/unit.c $(UNIT_OBJ) $(LIBS)
+
+check: $(UNIT_BIN)
+	@d=$$(mktemp -d) && ./$(UNIT_BIN) $$d 2>$$d/stderr.log; rc=$$?; \
+	 [ $$rc -eq 0 ] || cat $$d/stderr.log; rm -rf $$d; exit $$rc
+
+# libFuzzer targets (clang). The code under test is compiled into each target
+# so it is instrumented; run them with tests/fuzz.sh.
+FUZZ_CC      ?= clang
+FUZZ_FLAGS   ?= -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined
+FUZZ_TARGETS := threshold args hist targets
+FUZZ_OBJ     := $(filter-out $(ODIR)/wrk.o $(ODIR)/thresholds.o $(ODIR)/units.o,$(OBJ))
+
+fuzz: $(FUZZ_OBJ)
+	@for t in $(FUZZ_TARGETS); do \
+	  echo FUZZ $(ODIR)/fuzz-$$t; \
+	  $(FUZZ_CC) $(CFLAGS) $(FUZZ_FLAGS) -DFUZZ_TARGET=FUZZ_$$t $(LDFLAGS) -o $(ODIR)/fuzz-$$t \
+	    tests/fuzz.c $(FUZZ_OBJ) $(LIBS) || exit 1; \
+	done
+
 $(LUAJIT_DIR)/libluajit.a:
 	@echo Building LuaJIT...
 	@test -f $(LUAJIT_DIR)/Makefile || { echo "deps/LuaJIT missing: run git submodule update --init"; exit 1; }
 	@$(MAKE) -C $(LUAJIT_DIR) BUILDMODE=static $(LUAJIT_MAKEFLAGS)
 
-.PHONY: all clean
+.PHONY: all clean check fuzz
 .SUFFIXES:
 .SUFFIXES: .c .o .lua
 

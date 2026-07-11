@@ -54,6 +54,7 @@
 #define OPT_PROMETHEUS 274
 #define OPT_THRESHOLD  275
 #define LIMITS_INTERVAL_MS 100
+#define HIST_MAX_TOTAL (INT64_C(1) << 48)   // merge: largest accepted request count
 #define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
 
 typedef struct {

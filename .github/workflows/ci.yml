@@ -36,6 +36,9 @@ jobs:
       - name: Version
         run: ./wperfk -v
 
+      - name: Unit tests
+        run: make check
+
       - name: Smoke test
         run: tests/smoke.sh ./wperfk
 
@@ -43,6 +46,28 @@ jobs:
         with:
           name: wperfk-${{ matrix.name }}
           path: wperfk
+
+  fuzz:
+    name: fuzz (libFuzzer, 60 s per target)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - name: Install dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev clang-18 libclang-rt-18-dev
+      - name: Build fuzz targets
+        run: make -j4 CC=clang-18 FUZZ_CC=clang-18 fuzz
+      - name: Fuzz
+        run: tests/fuzz.sh 60
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crashes
+          path: |
+            obj/crash-*
+            obj/fuzz-*.log
 
   linux-musl-static:
     name: linux-x86_64-musl-static
@@ -57,7 +82,7 @@ jobs:
           docker run --rm -v "$PWD:/src" -w /src alpine:3.22 sh -ec '
             apk add --no-cache build-base perl linux-headers git openssl-dev openssl-libs-static
             git config --global --add safe.directory "*"
-            make -j4 STATIC=1'
+            make -j4 STATIC=1 && make STATIC=1 check'
           file wperfk
       - name: Smoke test
         run: tests/smoke.sh ./wperfk
@@ -91,6 +116,8 @@ jobs:
           make -j4 STATIC=1 CC=${{ matrix.cc }}
       - name: Version
         run: ./wperfk.exe -v
+      - name: Unit tests
+        run: make STATIC=1 CC=${{ matrix.cc }} check
       - name: Check DLL imports (system DLLs only)
         run: |
           set -euo pipefail
@@ -125,6 +152,7 @@ jobs:
             set -e
             git config --global --add safe.directory '*'
             gmake -j2 STATIC=1
+            gmake STATIC=1 check
             file wperfk
             ./wperfk -v
             bash tests/smoke.sh ./wperfk

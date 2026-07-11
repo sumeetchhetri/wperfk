@@ -2,6 +2,7 @@ import http.server, json, socketserver, ssl, sys, threading, time
 # usage: server.py PORT [CERT KEY [CLIENT_CA]]   (CLIENT_CA: require client certs)
 hits = {}
 lock = threading.Lock()
+stall = {'first': None, 'done': False}   # /stall: one 1 s pause, 1 s after the first request
 
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
@@ -14,7 +15,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if self.path=='/__hits':            # per "METHOD path" request counts
             with lock: b=json.dumps(hits).encode()
         elif self.path=='/__reset':
-            with lock: hits.clear()
+            with lock: hits.clear(); stall.update(first=None, done=False)
         else:
             with lock:
                 k=self.command+' '+self.path
@@ -32,6 +33,13 @@ class H(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'HTTP/1.1 200 OK\nContent-Length: 2\n\nok'); return
         if self.path=='/drop':            # keep-alive response, then the server closes anyway
             self.wfile.write(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'); self.close_connection=True; return
+        if self.path=='/stall':           # coordinated-omission test: the server freezes once
+            with lock:
+                now=time.monotonic()
+                if stall['first'] is None: stall['first']=now
+                pause = not stall['done'] and now-stall['first']>=1.0
+                if pause: stall['done']=True
+            if pause: time.sleep(1.0)
         if self.path=='/slow':            # fixed 50 ms response time (rate-not-reached tests)
             time.sleep(0.05)
         if self.path=='/204':
