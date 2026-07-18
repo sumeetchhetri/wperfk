@@ -35,6 +35,7 @@ static int reconnect_socket(thread *, connection *);
 static int calibrate(aeEventLoop *, long long, void *);
 static int sample_rate(aeEventLoop *, long long, void *);
 static int delayed_initial_connect(aeEventLoop *, long long, void *);
+static int delayed_reconnect(aeEventLoop *, long long, void *);
 static int check_timeouts(aeEventLoop *, long long, void *);
 
 static void socket_connected(aeEventLoop *, int, void *, int);
@@ -52,9 +53,15 @@ static uint64_t time_us();
 static int read_file(const char *, char **, size_t *);
 
 typedef struct {
-    uint64_t runtime_us, requests, bytes, rate, threads, connections, lag_max_us;
+    uint64_t runtime_us, requests, bytes, rate, threads, connections, lag_max_us, reconnects;
     errors errors;
 } hist_meta;
+
+// Connection lifecycle: reconnects without an error, connect and TLS timing.
+typedef struct {
+    uint64_t reconnects;
+    struct hdr_histogram *connect, *tls;
+} conn_report;
 
 // -R only: how close the run came to the target rate.
 typedef struct {
@@ -71,6 +78,7 @@ static int apply_resolve(char *, char *, char *, char *, char **, char **);
 static void progress_loop(thread *);
 static char *render_metrics(size_t *);
 static int write_hist(const char *, const char *, hist_meta *, uint64_t *,
+                      struct hdr_histogram *, struct hdr_histogram *,
                       struct hdr_histogram *, struct hdr_histogram *);
 static int scan_rate(char *, uint64_t *);
 static void report_errors(thread *);
@@ -84,7 +92,9 @@ static void print_stats_latency(stats *);
 static void print_hdr_latency(struct hdr_histogram*, const char*);
 static void print_json(FILE *, char *, uint64_t, uint64_t, uint64_t, errors *,
                        struct hdr_histogram *, struct hdr_histogram *, uint64_t *,
-                       const rate_report *);
+                       const rate_report *, const conn_report *);
+static void print_conn_report(const conn_report *, bool);
+static bool have_source_for(int);
 static rate_report make_rate_report(uint64_t, uint64_t, uint64_t, uint64_t,
                                     struct hdr_histogram *, uint64_t, uint64_t);
 static void print_rate_report(const rate_report *, uint64_t, struct hdr_histogram *,

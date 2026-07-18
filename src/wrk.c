@@ -45,6 +45,10 @@ static struct config {
     char    *resolve;
     char    *unix_socket;
     char    *prometheus;
+    bool     no_keepalive;
+    int      source_count;
+    struct sockaddr_storage source[MAX_SOURCE_IPS];
+    socklen_t source_len[MAX_SOURCE_IPS];
 } cfg;
 
 static struct {
@@ -103,6 +107,9 @@ static void usage() {
            "                           Omit for closed-loop max throughput.     \n"
            "                           Also N/<dur>: 50/1s, 3000/1m, 5/100ms     \n"
            "    -p, --pipeline    <N>  Pipeline N requests per connection       \n"
+           "        --no-keepalive     New connection for every request          \n"
+           "        --source-ip  <IPs> Bind connections to these local addresses,\n"
+           "                           round-robin (comma-separated)             \n"
            "    -n, --requests    <N>  Stop after N responses (no -d: no limit) \n"
            "        --warmup      <T>  Warm up for T, excluded from results     \n"
            "        --bailout     <N>  Stop after N errors (exit code 2)        \n"
@@ -206,6 +213,13 @@ int main(int argc, char **argv) {
     hdr_init(1, MAX_LATENCY, 3, &(statistics.requests->histogram));
 
 
+    if (cfg.no_keepalive) {   // tell the server too, unless the user set Connection
+        char **h = headers;
+        bool set = false;
+        for (; *h; h++) set = set || !strncasecmp(*h, "Connection:", 11);
+        if (!set) { *h++ = "Connection: close"; *h = NULL; }   // headers has argc slots: room for one more
+    }
+
     lua_State *L = script_create(cfg.script, url, headers);
     if (cfg.unix_socket) {
         if (!script_unix_addr(L, cfg.unix_socket)) {
@@ -246,6 +260,11 @@ int main(int argc, char **argv) {
         script_init(L, t, argc - optind, &argv[optind]);
 
         if (i == 0) {
+            if (cfg.source_count && !have_source_for(t->addr->ai_family)) {
+                fprintf(stderr, "--source-ip: no %s address for %s\n",
+                        t->addr->ai_family == AF_INET6 ? "IPv6" : "IPv4", connect_host);
+                exit(1);
+            }
             uint64_t pipeline = cfg.pipeline;
             cfg.pipeline = script_verify_request(t->L);
             cfg.dynamic = !script_is_static(t->L);
@@ -310,6 +329,7 @@ int main(int argc, char **argv) {
     uint64_t complete = 0;
     uint64_t bytes    = 0;
     uint64_t lag_max  = 0;
+    uint64_t reconnects = 0;
     errors errors     = { 0 };
     uint64_t *status_codes = zcalloc(600 * sizeof(uint64_t));
 
@@ -317,6 +337,9 @@ int main(int argc, char **argv) {
     hdr_init(1, MAX_LATENCY, 3, &latency_histogram);
     struct hdr_histogram* u_latency_histogram;
     hdr_init(1, MAX_LATENCY, 3, &u_latency_histogram);
+    struct hdr_histogram *connect_histogram, *tls_histogram;
+    hdr_init(1, MAX_LATENCY, 3, &connect_histogram);
+    hdr_init(1, MAX_LATENCY, 3, &tls_histogram);
 
     if (cfg.progress) {
         progress_loop(threads);
@@ -334,6 +357,7 @@ int main(int argc, char **argv) {
         complete += t->complete;
         bytes    += t->bytes;
         lag_max   = MAX(lag_max, t->lag_max);
+        reconnects += t->reconnects;
 
         errors.connect += t->errors.connect;
         errors.read    += t->errors.read;
@@ -345,7 +369,10 @@ int main(int argc, char **argv) {
 
         hdr_add(latency_histogram, t->latency_histogram);
         hdr_add(u_latency_histogram, t->u_latency_histogram);
+        hdr_add(connect_histogram, t->connect_histogram);
+        hdr_add(tls_histogram, t->tls_histogram);
     }
+    conn_report cr = { .reconnects = reconnects, .connect = connect_histogram, .tls = tls_histogram };
 
     long double runtime_s   = runtime_us / 1000000.0;
     long double req_per_s   = complete   / runtime_s;
@@ -386,6 +413,7 @@ int main(int argc, char **argv) {
         printf("  Socket errors: connect %d, read %d, write %d, timeout %d\n",
                errors.connect, errors.read, errors.write, errors.timeout);
     }
+    print_conn_report(&cr, cfg.latency || cfg.no_keepalive);
 
     if (errors.status) {
         printf("  Non-2xx or 3xx responses: %d\n", errors.status);
@@ -429,7 +457,7 @@ int main(int argc, char **argv) {
 
     if (json_out) {
         print_json(json_out, url, runtime_us, complete, bytes, &errors,
-                   latency_histogram, u_latency_histogram, status_codes, &rr);
+                   latency_histogram, u_latency_histogram, status_codes, &rr, &cr);
         fclose(json_out);
     }
 
@@ -437,9 +465,10 @@ int main(int argc, char **argv) {
         hist_meta m = {
             .runtime_us = runtime_us, .requests = complete, .bytes = bytes,
             .rate = cfg.rate, .threads = cfg.threads, .connections = cfg.connections,
-            .lag_max_us = lag_max, .errors = errors,
+            .lag_max_us = lag_max, .reconnects = reconnects, .errors = errors,
         };
-        if (write_hist(cfg.hist_out, url, &m, status_codes, latency_histogram, u_latency_histogram)) {
+        if (write_hist(cfg.hist_out, url, &m, status_codes, latency_histogram, u_latency_histogram,
+                       connect_histogram, tls_histogram)) {
             fprintf(stderr, "unable to write %s: %s\n", cfg.hist_out, strerror(errno));
             return 1;
         }
@@ -467,6 +496,9 @@ void *thread_main(void *arg) {
     tinymt64_init(&thread->rand, time_us());
     hdr_init(1, MAX_LATENCY, 3, &thread->latency_histogram);
     hdr_init(1, MAX_LATENCY, 3, &thread->u_latency_histogram);
+    hdr_init(1, MAX_LATENCY, 3, &thread->connect_histogram);
+    hdr_init(1, MAX_LATENCY, 3, &thread->tls_histogram);
+    thread->source_next = (uint64_t) (thread - all_threads);   // spread threads over the addresses
 
     char *request = NULL;
     size_t length = 0;
@@ -531,6 +563,22 @@ static int connect_socket(thread *thread, connection *c) {
 
     wpk_nonblock(fd);
 
+    if (cfg.source_count) {   // next source address of the target's family
+        int i;
+        do {
+            i = thread->source_next++ % cfg.source_count;
+        } while (cfg.source[i].ss_family != addr->ai_family);
+        if (wpk_bind(fd, (struct sockaddr *) &cfg.source[i], cfg.source_len[i]) == -1) goto error;
+    }
+
+    // A new connection has nothing in flight: whatever was pending died with the old one.
+    c->connected   = false;
+    c->tcp_done    = false;
+    c->in_response = false;
+    c->has_pending = false;
+    c->pending     = 0;
+    c->written     = 0;
+
     if (wpk_connect(fd, addr->ai_addr, addr->ai_addrlen) == -1) {
         if (!wpk_connect_pending()) goto error;
     }
@@ -547,8 +595,11 @@ static int connect_socket(thread *thread, connection *c) {
     }
 
   error:
+    // socket(), bind() or connect() failed outright (e.g. out of ports or fds):
+    // retry after a pause; the connection used to be lost for the rest of the run.
     thread->errors.connect++;
     if (fd >= 0) wpk_close(fd);
+    aeCreateTimeEvent(loop, CONNECT_RETRY_MS, delayed_reconnect, c, NULL);
     return -1;
 }
 
@@ -558,6 +609,12 @@ static int reconnect_socket(thread *thread, connection *c) {
     sock.close(c);
     wpk_close(c->fd);
     return connect_socket(thread, c);
+}
+
+static int delayed_reconnect(aeEventLoop *loop, long long id, void *data) {
+    connection *c = data;
+    connect_socket(c->thread, c);
+    return AE_NOMORE;
 }
 
 static int delayed_initial_connect(aeEventLoop *loop, long long id, void *data) {
@@ -627,8 +684,11 @@ static int end_warmup(aeEventLoop *loop, long long id, void *data) {
     memset(thread->status_codes, 0, sizeof(thread->status_codes));
     thread->errors_reported = 0;
     thread->lag_max = 0;
+    thread->reconnects = 0;
     hdr_reset(thread->latency_histogram);
     hdr_reset(thread->u_latency_histogram);
+    hdr_reset(thread->connect_histogram);
+    hdr_reset(thread->tls_histogram);
     thread->start   = time_us();
     thread->warming = false;
     return AE_NOMORE;
@@ -642,7 +702,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
     uint64_t maxAge = now - (cfg.timeout * 1000);
 
     for (uint64_t i = 0; i < thread->connections; i++, c++) {
-        if (maxAge > c->start) {
+        if (c->has_pending && maxAge > c->start) {   // idle connections cannot time out
             thread->errors.timeout++;
         }
     }
@@ -749,6 +809,9 @@ static uint64_t usec_to_next_send(connection *c) {
 
 static int delay_request(aeEventLoop *loop, long long id, void *data) {
     connection* c = data;
+    // Stale timer: the connection was replaced (socket_connected restarts sending),
+    // or a request is in flight (response_complete restarts it).
+    if (!c->connected || c->has_pending) return AE_NOMORE;
     uint64_t time_usec_to_wait = usec_to_next_send(c);
     if (time_usec_to_wait) {
         return round((time_usec_to_wait / 1000.0L) + 0.5); /* don't send, wait */
@@ -877,7 +940,8 @@ static int response_complete(llhttp_t *parser) {
     }
 
 
-    if (!llhttp_should_keep_alive(parser)) {
+    if (!llhttp_should_keep_alive(parser) || cfg.no_keepalive) {
+        thread->reconnects++;
         reconnect_socket(thread, c);
         goto done;
     }
@@ -889,15 +953,24 @@ static int response_complete(llhttp_t *parser) {
 
 static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
     connection *c = data;
+    thread *thread = c->thread;
+
+    if (!c->tcp_done) {
+        if (wpk_sock_error(fd)) goto error;   // refused, unreachable, timed out
+        c->tcp_done = true;
+        c->tcp_at   = time_us();
+        hdr_record_value(thread->connect_histogram, c->tcp_at - c->latest_connect);
+    }
 
     switch (sock.connect(c, cfg.host)) {
         case OK:    break;
         case ERROR: goto error;
         case RETRY: return;
     }
+    if (cfg.ctx) hdr_record_value(thread->tls_histogram, time_us() - c->tcp_at);
+    c->connected = true;
 
     llhttp_init(&c->parser, HTTP_RESPONSE, &parser_settings);
-    c->in_response = false;
     llhttp_set_lenient_optional_cr_before_lf(&c->parser, 1); // http_parser accepted bare LF
     c->parser.data = c;
     c->written = 0;
@@ -909,9 +982,13 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
     return;
 
   error:
-    c->thread->errors.connect++;
-    reconnect_socket(c->thread, c);
-
+    // Refused or failed: retry after a pause instead of spinning on a dead server.
+    thread->errors.connect++;
+    if (cfg.bailout) report_errors(thread);
+    aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
+    sock.close(c);
+    wpk_close(c->fd);
+    aeCreateTimeEvent(thread->loop, CONNECT_RETRY_MS, delayed_reconnect, c, NULL);
 }
 
 static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
@@ -992,9 +1069,16 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
         }
 
         if (n == 0) {
+            // Idle: nothing in flight, so the server closed a keep-alive
+            // connection (its idle timeout). Reconnect; not an error.
+            if (!c->has_pending && !c->in_response && !c->written) {
+                c->thread->reconnects++;
+                reconnect_socket(c->thread, c);
+                return;
+            }
             // EOF completes a close-delimited response (response_complete then
-            // reconnects, unless the run is stopping). EOF anywhere else, idle
-            // or mid-body, means the server closed on us: a read error.
+            // reconnects, unless the run is stopping). EOF anywhere else, with
+            // a request in flight or mid-body, means the server dropped it: a read error.
             bool completes = c->in_response && llhttp_message_needs_eof(&c->parser);
             if (llhttp_finish(&c->parser) != HPE_OK || !completes) goto error;
             return;
@@ -1074,8 +1158,42 @@ static struct option longopts[] = {
     { "unix-socket",    required_argument, NULL, OPT_UNIX },
     { "prometheus",     required_argument, NULL, OPT_PROMETHEUS },
     { "threshold",      required_argument, NULL, OPT_THRESHOLD },
+    { "no-keepalive",   no_argument,       NULL, OPT_NO_KEEPALIVE },
+    { "source-ip",      required_argument, NULL, OPT_SOURCE_IP },
     { NULL,             0,                 NULL,  0  }
 };
+
+// --source-ip A,B,...: numeric IPv4/IPv6 addresses (no ports), repeatable.
+static int parse_source_ips(struct config *cfg, const char *list) {
+    char *copy = strdup(list), *item = copy;
+    int rc = 0;
+    while (!rc && item) {
+        char *comma = strchr(item, ',');
+        if (comma) *comma++ = '\0';
+        struct addrinfo hints = { .ai_flags = AI_NUMERICHOST, .ai_family = AF_UNSPEC }, *res = NULL;
+        if (cfg->source_count == MAX_SOURCE_IPS) {
+            fprintf(stderr, "--source-ip: at most %d addresses\n", MAX_SOURCE_IPS);
+            rc = -1;
+        } else if (!*item || getaddrinfo(item, NULL, &hints, &res) || !res) {
+            fprintf(stderr, "--source-ip: '%s' is not a numeric IP address\n", item);
+            rc = -1;
+        } else {
+            memcpy(&cfg->source[cfg->source_count], res->ai_addr, res->ai_addrlen);
+            cfg->source_len[cfg->source_count++] = res->ai_addrlen;
+        }
+        if (res) freeaddrinfo(res);
+        item = comma;
+    }
+    free(copy);
+    return rc;
+}
+
+static bool have_source_for(int family) {
+    for (int i = 0; i < cfg.source_count; i++) {
+        if (cfg.source[i].ss_family == family) return true;
+    }
+    return false;
+}
 
 static int parse_args(struct config *cfg, char **url, struct http_parser_url *parts, char **headers, int argc, char **argv) {
     int c;
@@ -1190,6 +1308,12 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
             case OPT_THRESHOLD:
                 if (threshold_add(optarg)) return -1;
                 break;
+            case OPT_NO_KEEPALIVE:
+                cfg->no_keepalive = true;
+                break;
+            case OPT_SOURCE_IP:
+                if (parse_source_ips(cfg, optarg)) return -1;
+                break;
             case 'm':
                 cfg->method = optarg;
                 break;
@@ -1230,6 +1354,14 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
 
     if (threshold_needs_rate() && !cfg->rate) {
         fprintf(stderr, "--threshold on achieved or lag needs -R\n");
+        return -1;
+    }
+    if (cfg->no_keepalive && cfg->pipeline > 1) {
+        fprintf(stderr, "--no-keepalive cannot be combined with -p\n");
+        return -1;
+    }
+    if (cfg->source_count && cfg->unix_socket) {
+        fprintf(stderr, "--source-ip does not apply to --unix-socket\n");
         return -1;
     }
 
@@ -1375,7 +1507,7 @@ static void json_latency(FILE *out, const char *name, struct hdr_histogram *h) {
 static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t complete,
                        uint64_t bytes, errors *e, struct hdr_histogram *latency,
                        struct hdr_histogram *u_latency, uint64_t *status_codes,
-                       const rate_report *rr) {
+                       const rate_report *rr, const conn_report *cr) {
     double runtime_s = runtime_us / 1000000.0;
     uint64_t total_errors = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
 
@@ -1414,8 +1546,29 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     json_latency(out, "latency", latency);
     fputc(',', out);
     json_latency(out, "latency_uncorrected", u_latency);
+    fprintf(out, ",\"reconnects\":%"PRIu64",\"connections_opened\":%"PRId64",\"tls_handshakes\":%"PRId64",",
+            cr->reconnects, cr->connect->total_count, cr->tls->total_count);
+    json_latency(out, "connect", cr->connect);
+    fputc(',', out);
+    json_latency(out, "tls", cr->tls);
     thresholds_json(out);
     fprintf(out, "}\n");
+}
+
+static void print_conn_line(const char *name, const char *noun, struct hdr_histogram *h) {
+    printf("  %-8s %"PRId64" %s, mean %s, p50 %s, p99 %s, max %s\n", name, h->total_count, noun,
+           format_time_us(hdr_mean(h)), format_time_us(hdr_value_at_percentile(h, 50)),
+           format_time_us(hdr_value_at_percentile(h, 99)), format_time_us(hdr_max(h)));
+}
+
+// Reconnects always (they explain extra connects); timing with --latency or --no-keepalive.
+static void print_conn_report(const conn_report *cr, bool timing) {
+    if (cr->reconnects) {
+        printf("  Reconnects: %"PRIu64" (server closed the connection, or --no-keepalive)\n", cr->reconnects);
+    }
+    if (!timing) return;
+    if (cr->connect->total_count) print_conn_line("Connect:", "opened", cr->connect);
+    if (cr->tls->total_count)     print_conn_line("TLS:", "handshakes", cr->tls);
 }
 
 // -R: share of the scheduled requests that completed, worst schedule lag, and
@@ -1636,20 +1789,24 @@ static void write_hist_counts(FILE *f, const char *name, struct hdr_histogram *h
 }
 
 static int write_hist(const char *path, const char *url, hist_meta *m, uint64_t *codes,
-                      struct hdr_histogram *latency, struct hdr_histogram *u_latency) {
+                      struct hdr_histogram *latency, struct hdr_histogram *u_latency,
+                      struct hdr_histogram *connect, struct hdr_histogram *tls) {
     FILE *f = fopen(path, "w");
     if (!f) return -1;
     errors *e = &m->errors;
     fprintf(f, "wperfk-hist 1\nurl %s\nrate %"PRIu64"\nthreads %"PRIu64"\nconnections %"PRIu64"\n"
                "runtime_us %"PRIu64"\nrequests %"PRIu64"\nbytes %"PRIu64"\n"
-               "errors %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\n",
+               "errors %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\nreconnects %"PRIu64"\n",
             url, m->rate, m->threads, m->connections, m->runtime_us, m->requests, m->bytes,
-            e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, m->lag_max_us);
+            e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, m->lag_max_us,
+            m->reconnects);
     for (int s = 0; s < 600; s++) {
         if (codes[s]) fprintf(f, "status %d %"PRIu64"\n", s, codes[s]);
     }
     write_hist_counts(f, "latency", latency);
     write_hist_counts(f, "u_latency", u_latency);
+    write_hist_counts(f, "connect", connect);
+    write_hist_counts(f, "tls", tls);
     return fclose(f);
 }
 
@@ -1704,13 +1861,17 @@ static int merge_main(int argc, char **argv) {
         return 1;
     }
 
-    static struct hdr_histogram *latency, *u_latency;   // reused: merge may run more than once (tests)
+    static struct hdr_histogram *latency, *u_latency, *connect, *tls;   // reused: merge may run more than once (tests)
     if (!latency) {
         hdr_init(1, MAX_LATENCY, 3, &latency);
         hdr_init(1, MAX_LATENCY, 3, &u_latency);
+        hdr_init(1, MAX_LATENCY, 3, &connect);
+        hdr_init(1, MAX_LATENCY, 3, &tls);
     }
     hdr_reset(latency);
     hdr_reset(u_latency);
+    hdr_reset(connect);
+    hdr_reset(tls);
     hist_meta total = { 0 };
     uint64_t codes[600] = { 0 };
     char url[4096] = "", line[4096];
@@ -1743,6 +1904,7 @@ static int merge_main(int argc, char **argv) {
             else if (sscanf(line, "requests %"SCNu64, &m.requests) == 1) ;
             else if (sscanf(line, "bytes %"SCNu64, &m.bytes) == 1) ;
             else if (sscanf(line, "schedule_lag_max_us %"SCNu64, &m.lag_max_us) == 1) ;
+            else if (sscanf(line, "reconnects %"SCNu64, &m.reconnects) == 1) ;
             else if (sscanf(line, "errors %u %u %u %u %u %u", &e->connect, &e->read, &e->write,
                             &e->timeout, &e->status, &e->mismatch) == 6) ;
             else if (sscanf(line, "status %d %"SCNu64, &code, &count) == 2 && code > 0 && code < 600)
@@ -1751,6 +1913,10 @@ static int merge_main(int argc, char **argv) {
                 rc = read_hist_counts(f, argv[i], line, latency);
             else if (!strncmp(line, "hist u_latency ", 15))
                 rc = read_hist_counts(f, argv[i], line, u_latency);
+            else if (!strncmp(line, "hist connect ", 13))
+                rc = read_hist_counts(f, argv[i], line, connect);
+            else if (!strncmp(line, "hist tls ", 9))
+                rc = read_hist_counts(f, argv[i], line, tls);
         }
         fclose(f);
         if (rc) return 1;
@@ -1762,6 +1928,7 @@ static int merge_main(int argc, char **argv) {
         total.bytes       += m.bytes;
         total.runtime_us   = MAX(total.runtime_us, m.runtime_us); // runs are concurrent
         total.lag_max_us   = MAX(total.lag_max_us, m.lag_max_us);
+        total.reconnects  += m.reconnects;
         total.errors.connect  += e->connect;
         total.errors.read     += e->read;
         total.errors.write    += e->write;
@@ -1785,6 +1952,7 @@ static int merge_main(int argc, char **argv) {
         .achieved_pct = rr.achieved_pct, .lag_max_us = rr.lag_max_us,
     };
     bool thresholds_ok = thresholds_check(&result);
+    conn_report cr = { .reconnects = total.reconnects, .connect = connect, .tls = tls };
 
     FILE *out = stdout;
     if (json) {
@@ -1795,7 +1963,7 @@ static int merge_main(int argc, char **argv) {
         cfg.duration_set = true;
         stopped_by = STOP_MERGED;
         print_json(out, url, total.runtime_us, total.requests, total.bytes, &total.errors,
-                   latency, u_latency, codes, &rr);
+                   latency, u_latency, codes, &rr, &cr);
         return thresholds_ok ? 0 : 4;
     }
 
@@ -1810,6 +1978,7 @@ static int merge_main(int argc, char **argv) {
         printf("  Socket errors: connect %u, read %u, write %u, timeout %u\n",
                e->connect, e->read, e->write, e->timeout);
     }
+    print_conn_report(&cr, true);
     if (e->status)   printf("  Non-2xx or 3xx responses: %u\n", e->status);
     if (e->mismatch) printf("  Unexpected responses (--expect-*): %u\n", e->mismatch);
     printf("Requests/sec: %9.2f\n", runtime_s > 0 ? total.requests / runtime_s : 0.0);

@@ -15,7 +15,9 @@ MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$t
 $PY tests/server.py $HTTPS "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & p2=$!
 MTLS=18444   # requires a client certificate
 $PY tests/server.py $MTLS "$tmp/c.pem" "$tmp/k.pem" "$tmp/cc.pem" </dev/null >/dev/null 2>&1 & p3=$!
-trap 'kill $p1 $p2 $p3 2>/dev/null; rm -rf "$tmp"' EXIT
+IDLE=18082   # closes keep-alive connections idle for 0.3 s
+WPK_IDLE=0.3 $PY tests/server.py $IDLE </dev/null >/dev/null 2>&1 & p4=$!
+trap 'kill $p1 $p2 $p3 $p4 2>/dev/null; rm -rf "$tmp"' EXIT
 sleep 2
 
 fail=0
@@ -126,8 +128,9 @@ expect resolve          "d['requests']>0 and d['errors']['total']==0"   -t1 -c2 
 for f in chunked close http10 lf 204 big; do
   expect "framing-$f" "d['requests']>0 and d['errors']['total']==0" -t1 -c2 -d1s http://127.0.0.1:$HTTP/$f
 done
-# server drops keep-alive connections: counted as read errors, must not spin
-expect framing-drop     "d['requests']>50 and d['errors']['read']>0"    -t1 -c2 -d1s http://127.0.0.1:$HTTP/drop
+# server drops keep-alive connections: a reconnect if nothing was in flight yet, a read
+# error if the next request already was; either way it must not spin
+expect framing-drop     "d['requests']>50 and d['errors']['read']+d['reconnects']>0" -t1 -c2 -d1s http://127.0.0.1:$HTTP/drop
 
 # Windows AF_UNIX is not yet verified, so it is opt-in there (WPK_TEST_UNIX=1) and
 # never blocks a release. WPK_SKIP_UNIX=1 skips it anywhere (e.g. Wine lacks AF_UNIX).
@@ -187,6 +190,39 @@ expect co-corrected     "d['latency']['p99']>=800000 and d['latency']['p90']>=30
 reset
 expect co-closed-loop   "d['mode']=='closed' and d['latency']['max']>=900000 and d['latency']['p99']<300000" \
        -t1 -c1 -d4s $B/stall
+
+# P14: connection lifecycle
+# -R 4 over 2 connections: each sends every 0.5 s, the server closes after 0.3 s idle.
+# Those closes are reconnects, not read errors.
+expect idle-close       "d['errors']['total']==0 and d['reconnects']>=4 and d['requests']>=6" \
+       -t1 -c2 -d2s -R4 http://127.0.0.1:$IDLE/
+expect no-keepalive     "d['errors']['total']==0 and d['requests']>10 and d['connections_opened']>=d['requests'] and d['reconnects']>=d['requests']-2 and d['connect']['max']>0" \
+       -t1 -c2 -d1s --no-keepalive $B
+expect no-keepalive-tls "d['errors']['total']==0 and d['requests']>5 and d['tls_handshakes']>=d['requests'] and d['tls']['p50']>0" \
+       -t1 -c2 -d1s --no-keepalive https://localhost:$HTTPS/
+expect keepalive-timing "d['connections_opened']==2 and d['reconnects']==0 and d['tls_handshakes']==0" -t1 -c2 -d1s $B
+# a listener that accepts only wperfk's startup probe, then closes: every connection is
+# refused. Those are connect errors (not read errors), with no connect time recorded.
+GONE=18083
+$PY -c "
+import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(('127.0.0.1', $GONE)); s.listen(8); c, _ = s.accept(); c.close(); s.close()" & gone=$!
+sleep 0.5
+expect refused          "d['requests']==0 and d['errors']['connect']>0 and d['errors']['read']==0 and d['connections_opened']==0" \
+       -t1 -c2 -d1s http://127.0.0.1:$GONE/
+kill $gone 2>/dev/null
+# timeouts count only requests in flight: 4 connections at 1 req/s idle 4 s each, no timeouts;
+# a response slower than --timeout still counts
+expect idle-no-timeout  "d['errors']['timeout']==0 and d['requests']>=6" -t1 -c4 -d5s -R1 --timeout 1s $B
+expect timeout          "d['errors']['timeout']>0" -t1 -c1 -d3s --timeout 1s ${B}hang
+expect source-ip        "d['errors']['total']==0 and d['requests']>0" -t1 -c2 -d1s --source-ip 127.0.0.1 $B
+if [ "$(uname -s)" = Linux ]; then   # 127.0.0.0/8 is all loopback on Linux: the server must see .2
+  expect source-ip-peer "d['errors']['total']==0 and d['requests']>0" -t1 -c2 -d1s --source-ip 127.0.0.2 --expect-body 127.0.0.2 ${B}peer
+fi
+for bad in "--source-ip ::1" "--source-ip nope" "--source-ip 127.0.0.1:80" "--no-keepalive -p 2"; do
+  "$BIN" -t1 -c2 -d1s $bad $B >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 1 ]; then echo "ok   lifecycle-invalid $bad"; else echo "FAIL lifecycle-invalid $bad rc=$rc"; fail=1; fi
+done
 
 PROM=18990
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!

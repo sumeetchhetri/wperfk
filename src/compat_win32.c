@@ -83,6 +83,18 @@ int wpk_nodelay(int fd) {
                       (const char *) &one, sizeof(one)) == SOCKET_ERROR ? -1 : 0;
 }
 
+int wpk_bind(int fd, const struct sockaddr *addr, socklen_t len) {
+    return bind(wpk_native(fd), addr, len) == SOCKET_ERROR ? -1 : 0;
+}
+
+int wpk_sock_error(int fd) {
+    int err = 0, len = sizeof(err);
+    if (getsockopt(wpk_native(fd), SOL_SOCKET, SO_ERROR, (char *) &err, &len) == SOCKET_ERROR) {
+        return WSAGetLastError();
+    }
+    return err;
+}
+
 ssize_t wpk_recv(int fd, void *buf, size_t len) {
     int r = recv(wpk_native(fd), buf, (int) len, 0);
     return r == SOCKET_ERROR ? -1 : r;

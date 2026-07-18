@@ -187,8 +187,11 @@ static void test_hist_files(const char *dir) {
     uint64_t codes[600] = { 0 };
     codes[200] = 5; codes[503] = 1;
     hist_meta m = { .runtime_us = 2000000, .requests = 6, .bytes = 600, .rate = 3,
-                    .threads = 1, .connections = 2, .lag_max_us = 777, .errors = { .read = 2 } };
-    CHECK(!write_hist(path, "http://x/", &m, codes, h, u));
+                    .threads = 1, .connections = 2, .lag_max_us = 777, .reconnects = 4,
+                    .errors = { .read = 2 } };
+    int64_t cv[] = { 150, 250 };
+    struct hdr_histogram *conn = hist(cv, 2), *tls = hist(NULL, 0);
+    CHECK(!write_hist(path, "http://x/", &m, codes, h, u, conn, tls));
 
     struct hdr_histogram *back;
     hdr_init(1, MAX_LATENCY, 3, &back);
@@ -198,6 +201,14 @@ static void test_hist_files(const char *dir) {
     CHECK(back->total_count == 6);
     CHECK(hdr_max(back) == hdr_max(h) && hdr_min(back) == hdr_min(h));
     CHECK(hdr_value_at_percentile(back, 50) == hdr_value_at_percentile(h, 50));
+    struct hdr_histogram *cback;
+    hdr_init(1, MAX_LATENCY, 3, &cback);
+    f = open_hist_section(path, line, sizeof(line), "hist connect ");
+    CHECK(f && !read_hist_counts(f, path, line, cback) && cback->total_count == 2 && hdr_max(cback) == 250);
+    if (f) fclose(f);
+    f = open_hist_section(path, line, sizeof(line), "reconnects 4");
+    CHECK(f != NULL);
+    if (f) fclose(f);
 
     // corrupt sections are rejected, never written out of bounds
     const char *bad[] = {

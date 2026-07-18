@@ -11,7 +11,7 @@ Load-testing tools fall into two classes. They should not be compared on the sam
 | **A. Load generators** | Hit one or a few endpoints as hard or as precisely as possible, then report latency. One binary, flags, an optional small script. | wrk, wrk2, **wperfk**, oha, vegeta, bombardier, autocannon, hey, h2load |
 | **B. Scenario frameworks** | Model user journeys (login, browse, checkout), think time, many protocols, checks, CI thresholds, reports, cloud/distributed runners. | k6, Gatling, Locust, JMeter, Artillery |
 
-wperfk is a class A tool. Its job is to be the best one, and to borrow from class B only the features that CI pipelines need (thresholds, time series, reports). It should not try to become k6.
+wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeetchhetri/gatf), which is the class B platform: scenarios, open-model stages across engines, thresholds, live metrics export, reports, elastic workers, gRPC/GraphQL/WebSocket steps, data matrices. wperfk's job is to be the best class A engine: fast, the same on every OS, and deep on HTTP (pipelining, HTTP/2, HTTP/3). It adds only the primitives GATF drives (exit-code thresholds, stages, interval output, per-target stats) and leaves everything else to GATF. Gaps marked **→ GATF** below are closed there, not here.
 
 ## 2. Feature matrix
 
@@ -61,7 +61,8 @@ Ranked by how often the gap makes someone choose another tool.
 
 | # | Gap | Who has it | Why it matters | Suggested approach |
 |---|---|---|---|---|
-| G1 | **No HTTP/2 (or h2c)** | oha, vegeta, h2load, k6, Gatling | Most production APIs behind ALBs, CDNs and Envoy speak h2. gRPC needs it. This is the most common reason to pick oha over wrk today. | Use nghttp2 (MIT) in non-blocking callback mode, driven by `ae`. One h2 session per connection. `-p N` becomes max concurrent streams. Decide by ALPN, or `--h2c` for prior knowledge. Don't write our own framer. |
+| G1 | **No HTTP/2 (or h2c), no HTTP/3** | oha, vegeta, h2load, k6, Gatling; HTTP/3: h2load, oha (experimental) | Most production APIs behind ALBs, CDNs and Envoy speak h2, and CDNs increasingly offer h3. This is the most common reason to pick oha over wrk today. | HTTP/2: nghttp2 (MIT) in non-blocking callback mode, driven by `ae`; one session per connection; `-p N` becomes max concurrent streams; ALPN, or `--h2c` for prior knowledge. HTTP/3: ngtcp2 + nghttp3 (MIT) on OpenSSL 3.5's QUIC API, UDP sockets in the same event loop (wepoll on Windows). No framers of our own. |
+| G19 | **Pipelining only for static requests** | none in class A (wrk needs a script) | `-p` is dropped with `--targets` or any Lua `request()` (warning: "-p ignored"), so pipelined replays of real traffic are impossible. | Ask `request()` N times per batch and write the batch at once; keep the batch latency rules wrk2 already has. |
 | G2 | **No load shapes (only constant `-R`)** | k6, Gatling, Locust, vegeta (pacers) | Step and ramp tests find the knee of the latency curve. That is the most common question a load test answers. | `--stages 30s:100,2m:5000,30s:0` (rate) and the same for `-c` in closed mode. wrk2 schedules per connection (`R/c` per connection), so make the per-connection schedule a function of elapsed time. Phase markers go in `--json` and the time series. |
 | G3 ✅ P12 | **No SLO thresholds** | k6 thresholds, Gatling assertions | `--expect-*` checks correctness, not performance. CI pipelines need "fail if p99 > 250 ms". This is k6's main CI feature. | `--threshold 'p99<250ms' --threshold 'errors<0.1%' --threshold 'rps>900'`. Evaluate against the existing HdrHistograms. Exit code 4. Optional `abort` to stop early, like k6's `abortOnFail`. Little code. |
 | G4 ✅ P12 | **No warning when the target rate is not reached** | k6 (`dropped_iterations`) | With `-R 50000 -c 10`, the schedule falls behind. The latency is correctly inflated, but nothing tells the user why. People blame the server. | Track scheduled vs sent per connection. Report `rate_achieved` and `schedule_lag_max` in text and JSON. Warn when achieved < 95% of target or lag > 1 s, and suggest raising `-c`. |
@@ -73,50 +74,50 @@ Ranked by how often the gap makes someone choose another tool.
 |---|---|---|
 | G6 | **Aggregate-only stats for `--targets`/HAR.** The user can't see which endpoint is slow. | One histogram per target (they're fixed-size). Add `--group-by target` in text and JSON. A Lua `wrk.tag(name)` call in `request()` gives the same for scripts. |
 | G7 | **All targets must share one origin.** A real HAR session spans API, auth and CDN, and those requests are skipped. | One connection pool per origin per thread. Even simple version: allow N origins, round-robin as now. |
-| G8 | **No shared data across threads.** Lua environments are per thread, so `users.csv` has to be split by hand. Gatling feeders and k6 `SharedArray` handle this. | `--data users.csv`, loaded once, read-only and shared, plus an atomic cursor: `wrk.data.next()`. No general shared mutable state; that keeps it lock-free. |
+| G8 → GATF | **No shared data across threads.** Lua environments are per thread, so `users.csv` has to be split by hand. Gatling feeders and k6 `SharedArray` handle this. | `--data users.csv`, loaded once, read-only and shared, plus an atomic cursor: `wrk.data.next()`. No general shared mutable state; that keeps it lock-free. |
 | G9 | **No published, reproducible benchmark.** The README says "best engineered" but shows no evidence. Also no proof that the llhttp swap, Windows shim and new counters didn't make it slower than wrk. | Add a `bench/` harness with a fixed server (nginx or a Go hello-world, pinned with `taskset`). Compare wrk, wrk2, wperfk, oha, vegeta, bombardier and k6 on: max req/s per client core, client CPU at a fixed 10k req/s, RSS at 10k connections, and the latency floor added by the tool. Run it in CI as a regression gate against wrk. |
 | G10 ✅ P13 | **No test that proves the CO correction.** smoke.sh only checks that runs complete. | Test server with `--stall 1s every 10s`. At `-R 1000`, assert that corrected p99 ≥ ~1 s and uncorrected p99 is much lower. This is wrk2's famous demo, turned into a test. Also add unit tests for the rate parser, the targets and HAR parsers, and histogram merge. Fuzz the targets and HAR parsers. |
-| G11 | **Connection lifecycle.** A server closing an idle keep-alive connection counts as a read error. There's no connect or TLS handshake timing, and no new-connection-per-request mode. | Reconnect transparently and count it as `errors.reconnect`, not `read`. Add `--no-keepalive`. Add connect and TLS histograms (oha shows DNS and dial time). Add `--source-ip` (a list) to get past ~64k ephemeral ports per box. |
-| G12 | **No HTML report.** Gatling wins evaluations on this alone. | `wperfk report run.json [interval.hlog] > report.html`: one self-contained file, latency-over-time chart and percentile spectrum. Runs offline, no server. |
+| G11 ✅ P14 | **Connection lifecycle.** A server closing an idle keep-alive connection counts as a read error. There's no connect or TLS handshake timing, and no new-connection-per-request mode. | Reconnect transparently and count it as `errors.reconnect`, not `read`. Add `--no-keepalive`. Add connect and TLS histograms (oha shows DNS and dial time). Add `--source-ip` (a list) to get past ~64k ephemeral ports per box. |
+| G12 → GATF | **No HTML report.** Gatling wins evaluations on this alone. | `wperfk report run.json [interval.hlog] > report.html`: one self-contained file, latency-over-time chart and percentile spectrum. Runs offline, no server. |
 
 ### Tier 3: worth doing, but not urgent
 
 | # | Gap | Note |
 |---|---|---|
-| G13 | Distributed runs need manual start alignment | `wperfk agent` and `wperfk run --agents a,b,c`: synchronised start time, rate split across nodes, histograms pulled back automatically. Locust has this; k6 OSS needs Kubernetes. With static binaries this could be a real differentiator. |
-| G14 | gRPC (unary) | Comes almost free after G1: protobuf bytes from a file or Lua, `content-type: application/grpc`, trailers. |
-| G15 | WebSocket | Upgrade, then send and receive frames from Lua. Medium effort. Only worth it if users ask. |
-| G16 | Config file | `--config run.toml` for reproducible runs; also echo the effective config in `--json`. |
+| G13 → GATF | Distributed runs need manual start alignment | `wperfk agent` and `wperfk run --agents a,b,c`: synchronised start time, rate split across nodes, histograms pulled back automatically. Locust has this; k6 OSS needs Kubernetes. With static binaries this could be a real differentiator. |
+| G14 → GATF | gRPC (unary) | Comes almost free after G1: protobuf bytes from a file or Lua, `content-type: application/grpc`, trailers. |
+| G15 → GATF | WebSocket | Upgrade, then send and receive frames from Lua. Medium effort. Only worth it if users ask. |
+| G16 → GATF | Config file | `--config run.toml` for reproducible runs; also echo the effective config in `--json`. |
 | G17 | riscv64 | Already planned (PUC Lua 5.1 fallback). |
-| G18 | HTTP proxy, redirects, compression | Low value for benchmarking. oha has them. Add only if asked. |
+| G18 → GATF | HTTP proxy, redirects, compression | Low value for benchmarking. oha has them. Add only if asked. |
 
 ### Deliberately out of scope (say so in the README)
 
-Browser and real-user testing, GUIs, JMS/MQTT/JDBC, full virtual-user journeys with think time and correlation. **Use k6 or Gatling for these.** A short "When to use something else" section in the README builds more trust than pretending to cover everything.
+Browser and real-user testing, GUIs, JMS/MQTT/JDBC, full virtual-user journeys with think time and correlation. **These are GATF's (or k6's, Gatling's).** A short "When to use something else" section in the README builds more trust than pretending to cover everything.
 
 ## 5. Roadmap
 
-One gap per phase where possible; each phase is one patch and one commit.
+One gap per phase where possible; each phase is one patch and one commit. Revised after P13 to keep wperfk to the engine and leave the platform to GATF.
 
 | Phase | Scope | Gaps | Status |
 |---|---|---|---|
 | P12 | `--threshold` (exit 4, also on `merge`); achieved %, schedule lag and cause in `-R` mode | G3, G4 | ✅ |
 | P13 | Tests: stalling server proving the CO correction; unit tests (rate parser, targets, HAR, merge); parser fuzzing | G10 | ✅ |
-| P14 | Connection lifecycle: transparent reconnect, `--no-keepalive`, connect/TLS histograms, `--source-ip` | G11 | |
+| P14 | Connection lifecycle: idle-close reconnects, `--no-keepalive`, connect/TLS histograms, `--source-ip`; refused-connect, timeout and reconnect-state fixes | G11 | ✅ |
 | P15 | `bench/` harness, published results, CI regression gate against wrk | G9 | |
-| P16 | `--stages` for rate and connections | G2 | |
-| P17 | Per-second HdrHistogram interval log | G5 | |
-| P18 | Per-target stats, `wrk.tag()` | G6 | |
-| P19 | Targets on several origins | G7 | |
-| P20 | HTTP/2 (h2, h2c) via nghttp2 | G1 | |
-| P21 | Unary gRPC | G14 | |
-| P22 | `wperfk report` HTML | G12 | |
-| P23 | Shared read-only data feeder | G8 | |
-| P24 | Agent mode for coordinated distributed runs | G13 | |
-| later | WebSocket, config file, riscv64, proxy/redirects/compression | G15–G18 | |
+| P16 | Pipelining for every request source | G19 | |
+| P17 | `--stages` for rate and connections (what GATF's open-model stages drive) | G2 | |
+| P18 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | |
+| P19 | Per-target stats in `--json` | G6 | |
+| P20 | Targets on several origins | G7 | |
+| P21 | HTTP/2 (h2, h2c) via nghttp2 | G1 | |
+| P22 | HTTP/3 via ngtcp2 + nghttp3 | G1 | |
+| P23 | Performance pass from the P15 profiles | G9 | |
+| later | riscv64 | G17 | |
+| GATF | Shared data, HTML reports, distributed workers, gRPC, WebSocket, config, proxy | G8, G12–G16, G18 | → GATF |
 
-Tests (P13) and the benchmark gate (P15) come before the large engine changes. That way any regression from stages, per-target stats or HTTP/2 is caught. HTTP/2 is the largest adoption gap, but it is also the deepest change to the engine, so it comes after the gate.
+The benchmark gate (P15) comes before the engine changes, so any regression from pipelining, stages, per-target stats or the new protocols is caught. HTTP/2 and HTTP/3 change the engine the most, so they come last among the features; HTTP/3 gets its own phase because UDP on Windows is the riskiest part of the plan.
 
 ## 6. Positioning in one line
 
-> **wperfk: wrk and wrk2 in one static binary for every OS, with CO-correct latency, exactly mergeable results and CI thresholds. Use k6 or Gatling when you need user journeys; use wperfk when you need the truth about one endpoint.**
+> **wperfk: wrk and wrk2 in one static binary for every OS, with CO-correct latency, exactly mergeable results and CI thresholds, and the load engine of GATF. Use GATF (or k6, Gatling) for user journeys; use wperfk when you need the truth about an HTTP endpoint.**

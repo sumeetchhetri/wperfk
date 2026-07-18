@@ -1,5 +1,6 @@
-import http.server, json, socketserver, ssl, sys, threading, time
+import http.server, json, os, socketserver, ssl, sys, threading, time
 # usage: server.py PORT [CERT KEY [CLIENT_CA]]   (CLIENT_CA: require client certs)
+# WPK_IDLE=SECONDS: close keep-alive connections idle that long (like a server's idle timeout)
 hits = {}
 lock = threading.Lock()
 stall = {'first': None, 'done': False}   # /stall: one 1 s pause, 1 s after the first request
@@ -7,11 +8,14 @@ stall = {'first': None, 'done': False}   # /stall: one 1 s pause, 1 s after the 
 class H(http.server.BaseHTTPRequestHandler):
     protocol_version="HTTP/1.1"
     disable_nagle_algorithm=True
+    timeout=float(os.environ.get('WPK_IDLE','0')) or None
     def _r(self):
         n=int(self.headers.get('Content-Length',0) or 0)
         body=self.rfile.read(n) if n else b''
         code=200
         b=b'{"ok":true,"token":"abc"}'
+        if self.path=='/peer':              # the client's address (--source-ip tests)
+            b=self.client_address[0].encode()
         if self.path=='/__hits':            # per "METHOD path" request counts
             with lock: b=json.dumps(hits).encode()
         elif self.path=='/__reset':
@@ -40,6 +44,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 pause = not stall['done'] and now-stall['first']>=1.0
                 if pause: stall['done']=True
             if pause: time.sleep(1.0)
+        if self.path=='/hang':            # outlives --timeout 1s
+            time.sleep(2.5)
         if self.path=='/slow':            # fixed 50 ms response time (rate-not-reached tests)
             time.sleep(0.05)
         if self.path=='/204':

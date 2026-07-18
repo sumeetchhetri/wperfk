@@ -30,6 +30,7 @@
 #define SOCKET_TIMEOUT_MS   2000
 #define CALIBRATE_DELAY_MS  10000
 #define TIMEOUT_INTERVAL_MS 2000
+#define CONNECT_RETRY_MS    10     // pause after a failed connect
 #define RECORD_INTERVAL_MS  100
 
 /* long-only options */
@@ -53,6 +54,9 @@
 #define OPT_UNIX      273
 #define OPT_PROMETHEUS 274
 #define OPT_THRESHOLD  275
+#define OPT_NO_KEEPALIVE 276
+#define OPT_SOURCE_IP  277
+#define MAX_SOURCE_IPS 64
 #define LIMITS_INTERVAL_MS 100
 #define HIST_MAX_TOTAL (INT64_C(1) << 48)   // merge: largest accepted request count
 #define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
@@ -72,6 +76,10 @@ typedef struct {
     uint64_t mean;
     struct hdr_histogram *latency_histogram;
     struct hdr_histogram *u_latency_histogram;
+    struct hdr_histogram *connect_histogram;   // TCP connect (us)
+    struct hdr_histogram *tls_histogram;       // TLS handshake after connect (us)
+    uint64_t reconnects;  // new connections without an error: server close, idle close, --no-keepalive
+    uint64_t source_next;
     tinymt64_t rand;
     lua_State *L;
     errors errors;
@@ -92,6 +100,9 @@ typedef struct connection {
     thread *thread;
     llhttp_t parser;
     bool in_response;    // a response has started and not completed
+    bool connected;      // TCP (and TLS) established; requests may be written
+    bool tcp_done;       // this connect attempt has completed TCP
+    uint64_t tcp_at;     // when it did
     enum {
         FIELD, VALUE
     } state;

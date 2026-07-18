@@ -25,6 +25,8 @@ int     wpk_nonblock(int fd);
 int     wpk_connect(int fd, const struct sockaddr *addr, socklen_t len);
 bool    wpk_connect_pending(void);
 int     wpk_nodelay(int fd);
+int     wpk_bind(int fd, const struct sockaddr *addr, socklen_t len);
+int     wpk_sock_error(int fd);   // pending SO_ERROR (0: none)
 ssize_t wpk_recv(int fd, void *buf, size_t len);
 ssize_t wpk_send(int fd, const void *buf, size_t len);
 bool    wpk_would_block(void);
@@ -65,6 +67,23 @@ static inline bool wpk_connect_pending(void) { return errno == EINPROGRESS; }
 static inline int wpk_nodelay(int fd) {
     int one = 1;
     return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+}
+
+static inline int wpk_bind(int fd, const struct sockaddr *addr, socklen_t len) {
+#ifdef IP_BIND_ADDRESS_NO_PORT
+    // Linux: choose the port at connect() time, so one source address can carry
+    // more than 64k connections to different destinations.
+    int one = 1;
+    if (addr->sa_family == AF_INET) setsockopt(fd, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, &one, sizeof(one));
+#endif
+    return bind(fd, addr, len);
+}
+
+static inline int wpk_sock_error(int fd) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == -1) return errno;
+    return err;
 }
 
 static inline ssize_t wpk_recv(int fd, void *buf, size_t len) { return read(fd, buf, len); }

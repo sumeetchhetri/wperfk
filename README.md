@@ -155,6 +155,8 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 | `-t -c -d -s -H -L/--latency -U -B --timeout` | Same as wrk / wrk2 |
 | `-R, --rate <N>` | Constant rate: `2000`, `50/1s`, `3000/1m`, `5/100ms` (≥ 1 req/s). Omit for closed-loop max throughput |
 | `-p, --pipeline <N>` | Pipeline N requests per connection (no Lua needed) |
+| `--no-keepalive` | Open a new connection for every request (sends `Connection: close` unless you set `Connection`). Not with `-p` |
+| `--source-ip <IPs>` | Bind new connections to these local addresses, round-robin, comma-separated. Each connection uses one of the target's address family. On Linux, `IP_BIND_ADDRESS_NO_PORT` lets one address carry more than 64k connections |
 | `-n, --requests <N>` | Stop after exactly N responses. Without `-d`, there is no time limit |
 | `--warmup <T>` | Send traffic for T first, and exclude it from every result |
 | `--bailout <N>` | Stop after N errors, with exit code 2 |
@@ -235,10 +237,12 @@ wperfk merge --json node*.hist > combined.json
  "status_codes":{"200":202},"latency_unit":"us",
  "latency":{"min":…,"max":…,"mean":…,"stdev":…,"p50":…,"p75":…,"p90":…,"p99":…,"p99_9":…,"p99_99":…,"p99_999":…},
  "latency_uncorrected":{…},
+ "reconnects":0,"connections_opened":4,"tls_handshakes":0,
+ "connect":{"min":…,"max":…,"mean":…,…},"tls":{…},
  "thresholds":{"passed":true,"results":[{"expr":"p99<250ms","pass":true,"actual":6360.00,"limit":250000.00}]}}
 ```
 
-`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
+`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. `connect` is the TCP connect time and `tls` the TLS handshake after it, one value per connection opened; `reconnects` counts new connections that were not caused by an error: the server closed the connection (`Connection: close`, or its idle timeout while nothing was in flight), or `--no-keepalive`. The text report prints `Reconnects:` when there were any, and `Connect:` / `TLS:` lines with `--latency` or `--no-keepalive`. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
 
 ## Release assets
 
@@ -304,17 +308,18 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P7–P11 | CI and release fixes found by the first real runs; every release asset verified on its own platform | ✅ done |
 | P12 | `--threshold` (exit 4, also on `merge`); target-rate achieved %, schedule lag and cause in `-R` mode | ✅ done |
 | P13 | Tests: a stalling server that proves the CO correction, unit tests (`make check`), libFuzzer targets in CI; fixes for what fuzzing found | ✅ done |
-| P14 | Connection lifecycle: transparent reconnect, `--no-keepalive`, connect/TLS timing, `--source-ip` | planned |
-| P15 | `bench/` harness against wrk, oha, vegeta, k6; CI regression gate against wrk | planned |
-| P16 | Load shapes: `--stages` for rate and connections | planned |
-| P17 | Per-second HdrHistogram interval log | planned |
-| P18 | Per-target and tagged statistics | planned |
-| P19 | Targets on more than one origin | planned |
-| P20 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
-| P21 | Unary gRPC | planned |
-| P22 | Self-contained HTML report | planned |
-| P23 | Shared read-only data feeder for Lua | planned |
-| P24 | Agent mode: coordinated distributed runs | planned |
+| P14 | Connection lifecycle: idle closes reconnect instead of counting as errors, `--no-keepalive`, connect/TLS timing, `--source-ip`; fixes for silent refused connects, false timeouts and stale state after a reconnect | ✅ done |
+| P15 | `bench/` harness against wrk, oha, vegeta and k6; CI regression gate against wrk | planned |
+| P16 | HTTP/1.1 pipelining for every request source (`-p` with `--targets` and Lua `request()`) | planned |
+| P17 | Load shapes: `--stages` for rate and connections | planned |
+| P18 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |
+| P19 | Per-target statistics | planned |
+| P20 | Targets on more than one origin | planned |
+| P21 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
+| P22 | HTTP/3 via ngtcp2 and nghttp3 | planned |
+| P23 | Performance pass from the P15 profiles | planned |
+
+wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
 
 How wperfk compares with k6, Gatling, Locust, oha, vegeta and others, and why the phases are in this order: [docs/COMPARISON.md](docs/COMPARISON.md).
 
