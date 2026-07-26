@@ -1,0 +1,160 @@
+# wperfk in GATF: scope split and integration contract
+
+wperfk is GATF's default load engine (`perfConfig.type: wperfk`, run through `WrkTestCaseExecutor` behind the `PerfEngine` SPI). This document is for whoever builds the GATF side. It says what wperfk does and will do, what GATF does instead, and the exact interface between them.
+
+The GATF facts here come from GATF `main` at ac67abf (24 Oct 2026) and the GATF Tier 2–8 board. The board marks Δ168–Δ170 done (16 Nov), but those changes are not on public `main` yet. **Check every "GATF today" statement against the latest GATF source before you build on it.**
+
+## 1. The split
+
+| | wperfk (the engine) | GATF (the platform) |
+|---|---|---|
+| Job | Generate HTTP load fast and measure it correctly, on every OS | Decide what to load, when, from where, and what the result means |
+| Owns | Connections, HTTP/1.1 (pipelining), HTTP/2, HTTP/3, the open/closed load models, CO-corrected latency, histograms, exit-code thresholds, stages within one run, interval output | Scenarios and flows, environments and secrets, data matrices and feeders, stage plans across engines, SLO policy, live dashboards and metrics export, HTML reports, distributed and elastic workers, gRPC/GraphQL/WebSocket steps, schedules, notifications |
+| Never does | User journeys, reports, orchestration, non-HTTP protocols, config files, proxies | Re-implement load generation or latency maths: use wperfk's numbers, and its histograms for anything merged |
+
+Rule of thumb: a feature that needs the request loop (sockets, timing, protocol) goes in wperfk. A feature that needs to know about tests, runs, users or other machines goes in GATF.
+
+## 2. What wperfk provides today (P0–P14)
+
+### 2.1 Invocation
+
+| GATF `PerformanceConfig` | wperfk flag | Notes |
+|---|---|---|
+| `connections` | `-c N` | ≥ threads |
+| `threads` | `-t N` | Usually one per client core |
+| `durationSeconds` | `-d Ns` | Or `-n N` (stop after N responses) |
+| `rate` > 0 | `-R N` | Open loop, CO-corrected latency. Omit for closed loop. Also `N/1m`, `5/100ms` |
+| `timeout` | `--timeout Ns` | Since P14, counts only requests in flight |
+| `latency` | `--latency` | Text percentile table; also prints connect/TLS timing |
+| `filePath` (Lua) | `-s file.lua` | wrk-compatible Lua API |
+| `extras` | passed through | E.g. `--warmup 5s`, `--no-keepalive`, `--source-ip`, `-p 8` |
+| request body / method / headers | `--body` / `--body-file`, `-m`, `-H` | No Lua needed |
+| several requests | `--targets FILE` | vegeta format or `.har` (one origin per file until P21) |
+
+Always add `--json`. The JSON goes to stdout; the human report moves to stderr.
+
+### 2.2 `--json` result (one object; latencies in µs)
+
+Fields GATF should read (full list in the wperfk README):
+
+- **Run:** `version`, `mode` (`closed` / `rate`), `rate`, `threads`, `connections`, `runtime_us`, `stopped_by` (`duration`, `requests`, `bailout`, `signal`).
+- **Volume:** `requests`, `requests_per_sec`, `bytes`, `bytes_per_sec`, `status_codes` (map).
+- **Errors:** `errors.{total, connect, read, write, timeout, status, mismatch}`.
+- **Latency:** `latency.{min, mean, stdev, max, p50, p75, p90, p99, p99_9, p99_99, p99_999}`. With `-R` this is CO-corrected. `latency_uncorrected` has the same keys, measured from when each request was actually sent.
+- **Rate mode (P12):** `rate_achieved_pct`, `schedule_lag_max_us`, `rate_limited_by` (`none` / `connections` / `unknown`). All three are `null` in closed mode.
+- **Connections (P14):** `reconnects`, `connections_opened`, `tls_handshakes`, `connect.{…}` and `tls.{…}`, in the same shape as `latency`.
+- **Thresholds (P12):** `thresholds.{passed, results[{expr, pass, actual, limit}]}`.
+
+Mapping to GATF's `PerfSummary` common keys:
+
+| PerfSummary key | From wperfk `--json` |
+|---|---|
+| `tool` | `"wperfk"` |
+| `total_requests` | `requests` |
+| `rps` | `requests_per_sec` |
+| `lat_avg_ms`, `lat_p50_ms`, `lat_p90_ms`, `lat_p99_ms`, `lat_max_ms` | `latency.mean`, `.p50`, `.p90`, `.p99`, `.max`, each ÷ 1000 |
+| `transport_errors` | `errors.connect + read + write + timeout` |
+| `non_2xx` | Sum of `status_codes` outside 200–399. `errors.status` counts ≥ 400 only, so use the map |
+
+Keep the rest as wperfk's own keys: they are what lets GATF explain a result (`rate_limited_by`, `reconnects`, `latency_uncorrected`).
+
+### 2.3 Exit codes
+
+0 ok · 1 usage or setup error · 2 `--bailout` reached · 3 `--expect-*` mismatches · 4 a `--threshold` failed. When several apply, the lowest code wins. Treat 2–4 as test failures, not engine failures. The JSON is complete in every case except 1.
+
+### 2.4 Thresholds (P12)
+
+`--threshold 'p99<250ms,errors<0.1%' --threshold 'rps>=1k' --threshold 'achieved>=95%'`. Metrics: any `pN` (`p95`, `p99.9`), `mean`, `min`, `max`, `stdev`, `rps`, `requests`, `errors` (count or %), and with `-R`, `achieved` and `lag`. Time units are `us`, `ms` (the default) or `s`.
+
+### 2.5 Distributed results (P5, P12, P14)
+
+Each node runs with `--hist-out node.hist`. Then `wperfk merge [--json] [--threshold E]… *.hist` adds the HdrHistogram buckets, so merged percentiles are exact, not averaged. Merged JSON has the same shape, with `stopped_by: "merged"`. Old hist files merge with new ones: unknown lines are ignored and missing sections count as empty.
+
+### 2.6 Live metrics (P6)
+
+`--prometheus [HOST:]PORT` serves `/metrics` during the run:
+- `wperfk_requests_total`, `wperfk_responses_total`, `wperfk_errors_total{type}`, `wperfk_bytes_total`
+- `wperfk_connections`, `wperfk_running`, `wperfk_info`
+- `wperfk_latency_seconds` (summary)
+
+It is a pull endpoint only; pushing (OTLP, remote-write, InfluxDB) stays in GATF.
+
+### 2.7 Versions
+
+GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--prometheus`, `--targets`/HAR. **P12–P14 are not in a release yet**, so GATF needs a new pin once the next tag is cut. Until then, feature-detect: a missing JSON key means an older wperfk, so fall back to GATF's own logic.
+
+## 3. Coming from wperfk (code to these; the final shape lands with the phase)
+
+| Phase | wperfk feature | GATF uses it for | Draft contract |
+|---|---|---|---|
+| P16 | Microsecond send scheduling in `-R` mode | Trustworthy sub-millisecond latency SLOs: today about 0.8 ms of corrected p50 is wperfk's own timer granularity (wrk2 has the same flaw) | No interface change; corrected latency drops to the true value |
+| P17 | Pipelining for `--targets` and Lua `request()` | Pipelined replays of flows (Flow → load) | `-p N` works with any request source; the "-p ignored" warning goes away |
+| P18 | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,10s:5000,30s:0` = duration:target rate, linear ramp to each target (rate mode); the same with connections in closed mode. `--json` gains `stages[]` with per-stage stats |
+| P19 | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr): one JSON line per interval (default 1 s) with counts, errors and an encoded HdrHistogram. Lines from N nodes merge exactly |
+| P20 | Per-target stats | Per-endpoint SLOs (Δ169 "per endpoint") and reports | `--json` gains `targets[{method, url, requests, errors, latency{…}}]` when `--targets` is used |
+| P21 | Several origins per targets file | Flows that touch API, auth and CDN hosts | One connection pool per origin |
+| P22 | HTTP/2 (h2, h2c) | APIs behind ALB, Envoy or a CDN; gRPC load (see 4.8) | `--http2` / `--h2c`; `-p` becomes max concurrent streams |
+| P23 | HTTP/3 | CDN / edge endpoints | `--http3` |
+
+## 4. GATF work items
+
+Each item: what GATF does, how it uses wperfk, and how to check it's done.
+
+### 4.1 Read `--json`, not the wrk text (prerequisite for everything below)
+- **GATF today (ac67abf):** `WrkTestCaseExecutor.parse_wrk_output` regex-parses the text report for wrk, wrk2 and wperfk alike. Everything wperfk adds is lost: thresholds, rate diagnosis, the error split, connection stats, uncorrected latency.
+- **Do:** for `type: wperfk`, pass `--json`, parse stdout, and fill the common keys with the §2.2 mapping. Keep the text parser for wrk and wrk2. Board Δ168 lists this as done, so check whether it's merged first.
+- **Done when:** a wperfk result map has every `PerfSummary` key, plus `rate_limited_by`, `reconnects` and `latency_uncorrected`; and a threshold failure (exit 4) is reported as a failed check, not an engine crash.
+
+### 4.2 Stage plans (Δ168)
+- **Until P18:** run one wperfk per stage. Each run restarts its schedule and connections, so report each stage separately, and don't merge their latencies as one continuous run.
+- **After P18:** translate the stage plan to a single `--stages` argument and read the per-stage stats.
+- **Done when:** ramp → constant → spike runs within 10% of the target rate (Δ168's own acceptance), with `rate_achieved_pct` ≥ 95 in each constant stage.
+
+### 4.3 SLO thresholds (Δ169)
+- **Single node:** translate GATF thresholds into `--threshold` arguments and use exit code 4 and `thresholds.results` as the breach report. Percentiles, error rate and minimum throughput map one-to-one.
+- **Distributed:** evaluate with `wperfk merge --threshold …` on the collected hist files. Never average per-node percentiles.
+- **Per endpoint:** needs P20. Until then, run one wperfk per endpoint, or evaluate globally only.
+- **Abort early:** GATF-side. wperfk's `--bailout N` stops on an error count; a latency-based abort is GATF policy over the P19 interval stream.
+
+### 4.4 Live metrics export and live view (Δ170, Δ171)
+- **Until P19:** scrape `--prometheus` (§2.6) every second and convert it to OTLP, remote-write or Influx. The summary quantiles there are approximate.
+- **After P19:** read the interval JSON lines, which are exact and mergeable across workers, and feed both the exporters and the React view from them.
+- **Done when:** the exported totals equal the final `--json` totals (Δ170's acceptance).
+
+### 4.5 Distributed and elastic workers (G13, Δ172)
+- Each worker (host, Docker or Kubernetes Job) runs the same wperfk command, with `-R total/N` in rate mode, plus `--json --hist-out worker-i.hist`.
+- Start them together. wperfk starts sending as soon as it's launched, so start skew counts against the run. Keep it small relative to `-d`, and use `--warmup` to cover it.
+- Collect the hist files and run `wperfk merge --json [--threshold …]`. The merged JSON is the run's result.
+- **Done when:** merged `requests` equals the sum across workers and merged `latency.max` equals the largest worker max (wperfk's smoke test checks both for 2 nodes). Merged percentiles are those of the pooled samples by construction, since `merge` adds histogram buckets; check one by hand when you build it.
+
+### 4.6 HTML reports (G12)
+- Build them in GATF's reporting from `--json` (summary), the hist files (the full percentile spectrum, in the `wperfk-hist 1` text format: `hist <name> <lowest> <highest> <sigfigs> <counts_len>`, then `index count` lines, then `end`) and, after P19, the interval lines (latency over time).
+- Show `latency` and `latency_uncorrected` side by side in rate mode: the gap between them is what coordinated omission would have hidden.
+
+### 4.7 Data feeders and matrices (G8, Δ173–175)
+- GATF expands the data into requests and writes a `--targets` file: vegeta format, one block per request, with `@file` bodies. wperfk sends the targets round-robin per connection.
+- For per-virtual-user state (a token per user), generate a Lua script with the data embedded, or one targets file per worker. wperfk will not get a shared feeder.
+- Secrets: write them only into the per-run temp file, and redact them in anything GATF stores. wperfk never echoes request bodies.
+
+### 4.8 gRPC, GraphQL, WebSocket, SSE (G14, G15, Δ164–166)
+- These are GATF steps. GraphQL is plain HTTP POST, so it can be load-tested with wperfk today (`--targets` or `--body-file`).
+- gRPC load after P22: frame the protobuf body as a gRPC message, send it over `--http2` with `content-type: application/grpc` and a `te: trailers` header, and check `grpc-status` in Lua. Until then, use a gRPC-native load tool.
+- WebSocket and SSE load stay with GATF or a dedicated tool; wperfk won't add them.
+
+### 4.9 Reproducibility and config (G16)
+- The GATF test case is the config. Store, with every result: the exact wperfk argv, `version` from the JSON, the targets/Lua files' SHA-256, and the client OS/arch.
+
+### 4.10 Proxies, redirects, compression (G18)
+- Resolve redirects in GATF and load the final URL. A load test should not measure redirect hops by accident.
+- Compression: send `-H 'Accept-Encoding: gzip'` to test compressed responses. wperfk counts bytes on the wire and does not decompress.
+- Proxies: run the load generator where it can reach the target directly. Proxy support is out of scope for wperfk.
+
+### 4.11 Provisioning (`PerfToolProvisioner`)
+- Bump the pin to the first release with P12–P14, then the later phases as they ship. Keep the SHA-256 check and the vegeta fallback.
+- Prefer wperfk over the Docker wrk/wrk2 route on macOS and Windows: wperfk runs natively there, so Docker Desktop's VM no longer distorts the numbers.
+
+## 5. Things to tell users in GATF's docs
+- Use `rate` (open loop) for latency SLOs. Closed loop measures what the client could do, and hides queueing (coordinated omission).
+- If `rate_limited_by` is `connections`, the test was limited by the client, not the server. Raise `connections`.
+- Compare numbers within one engine. wperfk, vegeta and autocannon measure differently.
+- Until P16, sub-millisecond latencies from wperfk in `rate` mode are inflated by up to ~1 ms of its own timer granularity. Closed-loop and uncorrected latencies are not affected.

@@ -47,6 +47,38 @@ jobs:
           name: wperfk-${{ matrix.name }}
           path: wperfk
 
+  bench-gate:
+    name: bench gate (vs wrk and wrk2)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+      - name: Install dependencies
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libssl-dev
+      - name: Build wperfk
+        run: make -j4
+      - name: Build wrk and wrk2 (pinned)
+        run: |
+          set -euo pipefail
+          git clone -q https://github.com/wg/wrk ext/wrk && git -C ext/wrk checkout -q a211dd5
+          git clone -q https://github.com/giltene/wrk2 ext/wrk2 && git -C ext/wrk2 checkout -q 44a94c1
+          make -C ext/wrk -j4 WITH_OPENSSL=/usr >/dev/null
+          make -C ext/wrk2 -j4 >/dev/null
+      - name: Gate
+        run: |
+          python3 bench/bench.py --gate --repeat 5 --duration 5 --rate 20000 \
+            --tools wperfk=./wperfk,wrk=ext/wrk/wrk,wrk2=ext/wrk2/wrk --out bench-gate
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-gate
+          path: bench-gate.*
+
   fuzz:
     name: fuzz (libFuzzer, 60 s per target)
     runs-on: ubuntu-24.04

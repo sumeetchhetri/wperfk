@@ -520,9 +520,15 @@ void *thread_main(void *arg) {
         c->catch_up_throughput = throughput * 2;
         c->complete   = 0;
         c->caught_up  = true;
-        // Rate mode: stagger connects 5 msec apart within thread.
-        // Closed loop: connect all at once, like wrk.
-        aeCreateTimeEvent(loop, cfg.rate ? i * 5 : 0, delayed_initial_connect, c, NULL);
+        // Rate mode: stagger connects 5 msec apart within thread (wrk2).
+        // Closed loop: connect now, like wrk. Zero-delay timers here left the server
+        // ~25% idle from 1000 connections (P15 bench: 31k vs wrk's 41k req/s).
+        if (cfg.rate) {
+            aeCreateTimeEvent(loop, i * 5, delayed_initial_connect, c, NULL);
+        } else {
+            c->thread_start = time_us();
+            connect_socket(thread, c);
+        }
     }
 
     uint64_t stagger = cfg.rate ? thread->connections * 5 : 0;

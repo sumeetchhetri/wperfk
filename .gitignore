@@ -4,3 +4,5 @@
 /wperfk.exe
 /obj/
 .idea
+/bench/server/server
+/bench/server/server.exe

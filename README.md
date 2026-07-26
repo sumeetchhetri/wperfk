@@ -276,6 +276,7 @@ make STATIC=1 VERSION=x.y # release-style build (use Alpine/musl on Linux)
 make check                # unit tests (parsers, thresholds, histogram files, targets/HAR)
 tests/smoke.sh ./wperfk   # end to end: HTTP, HTTPS, every script in scripts/, the CO correction
 make fuzz && tests/fuzz.sh 60   # libFuzzer + ASan/UBSan on every input parser (needs clang)
+bench/bench.py --tools wperfk=./wperfk,wrk=/path/wrk,oha=/path/oha   # comparison (needs Go for the server)
 ```
 
 On Windows, build in an [MSYS2](https://www.msys2.org) UCRT64 shell (CLANGARM64 on ARM64):
@@ -309,15 +310,16 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P12 | `--threshold` (exit 4, also on `merge`); target-rate achieved %, schedule lag and cause in `-R` mode | ✅ done |
 | P13 | Tests: a stalling server that proves the CO correction, unit tests (`make check`), libFuzzer targets in CI; fixes for what fuzzing found | ✅ done |
 | P14 | Connection lifecycle: idle closes reconnect instead of counting as errors, `--no-keepalive`, connect/TLS timing, `--source-ip`; fixes for silent refused connects, false timeouts and stale state after a reconnect | ✅ done |
-| P15 | `bench/` harness against wrk, oha, vegeta and k6; CI regression gate against wrk | planned |
-| P16 | HTTP/1.1 pipelining for every request source (`-p` with `--targets` and Lua `request()`) | planned |
-| P17 | Load shapes: `--stages` for rate and connections | planned |
-| P18 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |
-| P19 | Per-target statistics | planned |
-| P20 | Targets on more than one origin | planned |
-| P21 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
-| P22 | HTTP/3 via ngtcp2 and nghttp3 | planned |
-| P23 | Performance pass from the P15 profiles | planned |
+| P15 | `bench/` harness and CI gate against wrk and wrk2 (`bench/bench.py`); closed-loop connections open directly, removing a server-idle gap from 1000 connections | ✅ done |
+| P16 | Microsecond send scheduling in `-R` mode (corrected latency currently includes up to ~1 ms of timer slop, as in wrk2) | planned |
+| P17 | HTTP/1.1 pipelining for every request source (`-p` with `--targets` and Lua `request()`) | planned |
+| P18 | Load shapes: `--stages` for rate and connections | planned |
+| P19 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |
+| P20 | Per-target statistics | planned |
+| P21 | Targets on more than one origin | planned |
+| P22 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
+| P23 | HTTP/3 via ngtcp2 and nghttp3 | planned |
+| P24 | Performance pass from the P15 profiles | planned |
 
 wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
 
