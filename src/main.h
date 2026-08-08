@@ -24,6 +24,9 @@
 #include "stats.h"
 #include "units.h"
 #include "zmalloc.h"
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include "thresholds.h"
 
 struct config;

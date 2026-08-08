@@ -62,7 +62,7 @@ Ranked by how often the gap makes someone choose another tool.
 | # | Gap | Who has it | Why it matters | Suggested approach |
 |---|---|---|---|---|
 | G1 | **No HTTP/2 (or h2c), no HTTP/3** | oha, vegeta, h2load, k6, Gatling; HTTP/3: h2load, oha (experimental) | Most production APIs behind ALBs, CDNs and Envoy speak h2, and CDNs increasingly offer h3. This is the most common reason to pick oha over wrk today. | HTTP/2: nghttp2 (MIT) in non-blocking callback mode, driven by `ae`; one session per connection; `-p N` becomes max concurrent streams; ALPN, or `--h2c` for prior knowledge. HTTP/3: ngtcp2 + nghttp3 (MIT) on OpenSSL 3.5's QUIC API, UDP sockets in the same event loop (wepoll on Windows). No framers of our own. |
-| G20 | **Millisecond send timers in `-R` mode** (found by P15) | oha schedules in µs | At 1000 req/s, wperfk's corrected p50 is 994 µs against 183 µs uncorrected, and oha reports ~150 µs on the same server: about 0.8 ms of "latency" is the tool's own timer rounding. wrk2 has the same flaw. For a tool whose point is correct latency, this is the most important gap left. | µs deadlines in `ae`: `epoll_pwait2` (Linux ≥ 5.11, ns timeout), kqueue's `timespec`, and on wepoll/older kernels sleep to the last ms then finish with a short spin. Measure the slop itself in a test. |
+| G20 ✅ P16 | **Millisecond send timers in `-R` mode** (found by P15) | oha schedules in µs | At 1000 req/s, wperfk's corrected p50 is 994 µs against 183 µs uncorrected, and oha reports ~150 µs on the same server: about 0.8 ms of "latency" is the tool's own timer rounding. wrk2 has the same flaw. For a tool whose point is correct latency, this is the most important gap left. | µs deadlines in `ae`: `epoll_pwait2` (Linux ≥ 5.11, ns timeout), kqueue's `timespec`, and on wepoll/older kernels sleep to the last ms then finish with a short spin. Measure the slop itself in a test. |
 | G19 | **Pipelining only for static requests** | none in class A (wrk needs a script) | `-p` is dropped with `--targets` or any Lua `request()` (warning: "-p ignored"), so pipelined replays of real traffic are impossible. | Ask `request()` N times per batch and write the batch at once; keep the batch latency rules wrk2 already has. |
 | G2 | **No load shapes (only constant `-R`)** | k6, Gatling, Locust, vegeta (pacers) | Step and ramp tests find the knee of the latency curve. That is the most common question a load test answers. | `--stages 30s:100,2m:5000,30s:0` (rate) and the same for `-c` in closed mode. wrk2 schedules per connection (`R/c` per connection), so make the per-connection schedule a function of elapsed time. Phase markers go in `--json` and the time series. |
 | G3 ✅ P12 | **No SLO thresholds** | k6 thresholds, Gatling assertions | `--expect-*` checks correctness, not performance. CI pipelines need "fail if p99 > 250 ms". This is k6's main CI feature. | `--threshold 'p99<250ms' --threshold 'errors<0.1%' --threshold 'rps>900'`. Evaluate against the existing HdrHistograms. Exit code 4. Optional `abort` to stop early, like k6's `abortOnFail`. Little code. |
@@ -106,7 +106,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P13 | Tests: stalling server proving the CO correction; unit tests (rate parser, targets, HAR, merge); parser fuzzing | G10 | ✅ |
 | P14 | Connection lifecycle: idle-close reconnects, `--no-keepalive`, connect/TLS histograms, `--source-ip`; refused-connect, timeout and reconnect-state fixes | G11 | ✅ |
 | P15 | `bench/` harness, CI gate against wrk and wrk2; fix for the closed-loop server-idle gap at ≥ 1000 connections | G9 | ✅ |
-| P16 | Microsecond send scheduling | G20 | |
+| P16 | Microsecond send scheduling; corrected latency counts only server-caused delay | G20 | ✅ |
 | P17 | Pipelining for every request source | G19 | |
 | P18 | `--stages` for rate and connections (what GATF's open-model stages drive) | G2 | |
 | P19 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | |
@@ -120,29 +120,29 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 
 The benchmark gate (P15) now runs on every push, so any regression from the changes below is caught. HTTP/2 and HTTP/3 change the engine the most, so they come last among the features; HTTP/3 gets its own phase because UDP on Windows is the riskiest part of the plan.
 
-### First measurements (P15, `bench/bench.py`)
+### Measurements (`bench/bench.py`, updated with P16)
 
-A 2-vCPU VM: server (Go, 1 core) on CPU 0, client on CPU 1, 5 s runs, median of 3. Indicative only: a small, shared machine.
+A 2-vCPU VM: server (Go, 1 core) on CPU 0, client on CPU 1, 5 s runs, median of 3. Latency in the rate scenarios is CO-corrected for all three tools (oha with `--latency-correction`, which is off by default). Indicative only: a small, shared machine.
 
 | Scenario | Tool | Req/s | Client CPU µs/req | Peak RSS | p50 | p99 |
 |---|---|---|---|---|---|---|
-| closed, 64 conns | wperfk | 54,978 | 8.29 | 17 MB | 1.08 ms | 3.31 ms |
-| | wrk | 58,898 | 8.56 | 17 MB | 1.08 ms | 3.07 ms |
-| | oha | 74,952 | 11.37 | 136 MB | 765 µs | 3.14 ms |
-| closed, 2000 conns | wperfk | 43,112 | 10.03 | 17 MB | 44.2 ms | 62.4 ms |
-| | wrk | 41,193 | 10.53 | 17 MB | 45.4 ms | 76.6 ms |
-| | oha | 47,612 | 15.90 | 165 MB | 39.6 ms | 64.8 ms |
-| 10k req/s, 64 conns | wperfk | 9,685 | 22.11 | 17 MB | 1.02 ms | 2.27 ms |
-| | wrk2 | 9,687 | 21.55 | 17 MB | 1.01 ms | 2.48 ms |
-| | oha | 9,996 | 25.00 | 23 MB | 155 µs | 823 µs |
-| 1k req/s, 10 conns | wperfk | 996 | 28.25 | 17 MB | 979 µs | 2.08 ms |
-| | wrk2 | 996 | 29.13 | 17 MB | 900 µs | 2.04 ms |
-| | oha | 1,000 | 81.18 | 17 MB | 142 µs | 454 µs |
+| closed, 64 conns | wperfk | 52,699 | 8.66 | 18 MB | 1.15 ms | 3.31 ms |
+| | wrk | 53,024 | 9.07 | 18 MB | 1.21 ms | 3.68 ms |
+| | oha | 66,493 | 12.22 | 113 MB | 888 µs | 3.39 ms |
+| closed, 2000 conns | wperfk | 38,451 | 10.89 | 18 MB | 47.0 ms | 79.9 ms |
+| | wrk | 38,712 | 11.36 | 18 MB | 48.8 ms | 79.9 ms |
+| | oha | 45,556 | 16.99 | 163 MB | 41.7 ms | 78.9 ms |
+| 10k req/s, 64 conns | wperfk | 9,688 | 31.41 | 18 MB | **58 µs** | **426 µs** |
+| | wrk2 | 9,686 | 23.25 | 18 MB | 1.03 ms | 2.48 ms |
+| | oha | 9,994 | 27.10 | 23 MB | 245 µs | 2.03 ms |
+| 1k req/s, 10 conns | wperfk | 996 | 24.92 | 18 MB | 195 µs | 615 µs |
+| | wrk2 | 996 | 33.63 | 18 MB | 960 µs | 2.43 ms |
+| | oha | 1,000 | 91.40 | 18 MB | 154 µs | 412 µs |
 
 What they show:
-- **wperfk matches wrk and wrk2 on cost** (CPU per request within a few %) and memory; the CI gate holds it there.
-- **oha uses 13–187% more CPU per request, and 8–10× the memory in closed loop**, but gets 27% more req/s from the same one-core server with 64 connections. Its request timing apparently lets the server work more efficiently. Worth understanding in P24.
-- **Rate-mode latency below ~1 ms is not trustworthy in wperfk or wrk2** (G20, P16). oha's lower p50/p99 there is the real server latency.
+- **Closed loop:** wperfk matches wrk on cost and memory (the CI gate holds it there). P15 fixed a gap from 1000 connections, where wperfk had left the server ~25% idle.
+- **Rate mode:** since P16, wperfk's corrected latency is the lowest of the three at 10k req/s and close to oha at 1k. wrk2's ~1 ms floor is its own timer rounding. The price is CPU: 1.35× wrk2 at 10k (more wakeups, by design), and the gate allows up to 1.35× at 20k. At 1k req/s wperfk uses less CPU than wrk2 and a quarter of oha's.
+- **oha** gets 18–26% more req/s from the same one-core server in closed loop, with 40–56% more CPU per request and 6–9× the memory. Its request timing apparently lets the server work more efficiently. Worth understanding in P24.
 - vegeta, bombardier and k6 could not be built in this VM. The `bench` workflow (manual) runs all seven on a GitHub runner.
 
 ## 6. Positioning in one line

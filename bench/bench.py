@@ -20,8 +20,10 @@ says. When the server is the bottleneck every tool shows similar req/s, so CPU p
 the number that separates them.
 
 --gate: throughput against wrk and rate against wrk2 (median of --repeat runs). Exit 1 if
-wperfk's req/s falls below --tolerance x wrk's, or its CPU per request rises above
-wrk's (wrk2's) / --tolerance.
+wperfk's req/s falls below --tolerance x wrk's, its closed-loop CPU per request rises above
+wrk's / --tolerance, or its rate-mode CPU per request above --rate-cpu-budget x wrk2's.
+That budget is separate because wperfk schedules sends to ~0.1 ms where wrk2 rounds to
+whole milliseconds and sends in bursts: more wakeups, by design (P16).
 """
 import argparse, json, os, re, resource, shutil, socket, statistics, subprocess, sys, tempfile, time
 
@@ -84,7 +86,7 @@ class Wrk2(Tool):
 class Oha(Tool):
     def argv(self, url, c, d, rate, t, tmp):
         return ([self.path, '-z', f'{d}s', '-c', str(c), '--no-tui', '--output-format', 'json']
-                + (['-q', str(rate)] if rate else []) + [url])
+                + (['-q', str(rate), '--latency-correction'] if rate else []) + [url])   # CO-corrected, like wperfk/wrk2
     def parse(self, out, tmp):
         j = json.loads(out)
         lp = j.get('latencyPercentiles', {})
@@ -217,6 +219,8 @@ def main():
     ap.add_argument('--server-cpus', default=None, help='e.g. 0-1 as 0,1')
     ap.add_argument('--gate', action='store_true', help='wperfk vs wrk (throughput) and wrk2 (rate)')
     ap.add_argument('--tolerance', type=float, default=0.90)
+    ap.add_argument('--rate-cpu-budget', type=float, default=1.35,
+                    help='max rate-mode CPU per request relative to wrk2')
     ap.add_argument('--out', default=None, help='write OUT.md and OUT.json')
     a = ap.parse_args()
 
@@ -274,7 +278,8 @@ def main():
         w, b = ratio('throughput', 'wrk', 'cpu_us_per_req')
         checks.append(('throughput CPU µs/req vs wrk', w, b, w is not None and w <= b / a.tolerance))
         w, b = ratio('rate', 'wrk2', 'cpu_us_per_req')
-        checks.append(('rate CPU µs/req vs wrk2', w, b, w is not None and w <= b / a.tolerance))
+        checks.append((f'rate CPU µs/req vs wrk2 (budget {a.rate_cpu_budget:.2f}×)', w, b,
+                       w is not None and w <= b * a.rate_cpu_budget))
         md += f'\n\n**Gate** (tolerance {a.tolerance:.2f}):\n\n| Check | wperfk | baseline | Result |\n|---|---|---|---|\n'
         for name, w, b, ok in checks:
             md += f"| {name} | {fmt(w, 'f2')} | {fmt(b, 'f2')} | {'pass' if ok else 'FAIL'} |\n"

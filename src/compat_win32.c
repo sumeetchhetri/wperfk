@@ -11,6 +11,7 @@
 
 #include "compat.h"
 #include <windows.h>
+#include <mmsystem.h>   // timeBeginPeriod
 
 #define WPK_FIRST_FD 3
 #define WPK_MAX_FDS  65536
@@ -24,6 +25,9 @@ static SRWLOCK lock    = SRWLOCK_INIT;
 int wpk_net_init(void) {
     WSADATA wsa;
     for (int i = 0; i < WPK_MAX_FDS; i++) fds[i] = INVALID_SOCKET;
+    // Timed waits otherwise round to the ~15.6 ms system tick, far coarser
+    // than -R schedules. Ended automatically when the process exits.
+    timeBeginPeriod(1);
     return WSAStartup(MAKEWORD(2, 2), &wsa) ? -1 : 0;
 }
 

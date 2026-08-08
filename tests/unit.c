@@ -313,6 +313,42 @@ static void test_merge_repeat(const char *dir) {
     CHECK(merge_main(2, argv) == 1);
 }
 
+// P16: a 300 us timer must fire close to its deadline. Median lateness over
+// 200 shots: precise backends (epoll_pwait2, kqueue) well under 0.2 ms;
+// millisecond-only ones (wepoll, old kernels) within aeTimeoutMs' 1 ms rounding.
+static long long shot_due, lateness[200];
+static int shots;
+static int timer_shot(aeEventLoop *loop, long long id, void *data) {
+    lateness[shots++] = aeNowUs() - shot_due;
+    if (shots == 200) { aeStop(loop); return AE_NOMORE; }
+    shot_due = aeNowUs() + 300;
+    aeCreateTimeEventUs(loop, 300, timer_shot, NULL, NULL);
+    return AE_NOMORE;
+}
+static int cmp_ll(const void *a, const void *b) {
+    return (*(const long long *) a > *(const long long *) b) - (*(const long long *) a < *(const long long *) b);
+}
+static void test_timer_precision(void) {
+    aeEventLoop *loop = aeCreateEventLoop(16);
+    shots = 0;
+    shot_due = aeNowUs() + 300;
+    aeCreateTimeEventUs(loop, 300, timer_shot, NULL, NULL);
+    aeMain(loop);
+    aeDeleteEventLoop(loop);
+    qsort(lateness, 200, sizeof(lateness[0]), cmp_ll);
+    long long median = lateness[100];
+#if defined(_WIN32)
+    long long limit = 2500;
+#elif !defined(__linux__)
+    long long limit = 1000;   // kqueue is precise, but macOS coalesces timers
+#else
+    long long limit = getenv("WPERFK_NO_EPOLL_PWAIT2") ? 1500 : 200;
+#endif
+    printf("timer: 300 us shots, median lateness %lld us (limit %lld), min %lld\n", median, limit, lateness[0]);
+    CHECK(lateness[0] >= 0);          // never early
+    CHECK(median <= limit);
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     test_scan_rate();
@@ -323,6 +359,10 @@ int main(int argc, char **argv) {
     test_rate_report();
     test_hist_files(dir);
     test_merge_repeat(dir);
+#ifdef _WIN32
+    wpk_net_init();   // timeBeginPeriod(1), as wperfk's main does
+#endif
+    test_timer_precision();
     test_targets(dir);
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;

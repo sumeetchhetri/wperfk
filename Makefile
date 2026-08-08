@@ -32,7 +32,7 @@ else ifeq ($(TARGET), windows)
 	CFLAGS  := $(filter-out -std=c99,$(CFLAGS)) -std=gnu99
 	CFLAGS  += -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOGDI -DNOMINMAX
 	CFLAGS  += -Isrc/compat/win32 -Ideps/wepoll
-	LIBS    += -lws2_32 -lcrypt32 -lbcrypt -luser32 -ladvapi32 -lgdi32
+	LIBS    += -lws2_32 -lcrypt32 -lbcrypt -luser32 -ladvapi32 -lgdi32 -lwinmm
 	# Native MSYS2: don't rely on LuaJIT parsing `uname -s` (which varies by
 	# MSYS2 environment). Cross builds set LUAJIT_MAKEFLAGS themselves.
 	ifeq ($(OS),Windows_NT)

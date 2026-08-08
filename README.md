@@ -107,6 +107,8 @@ This is our reading of the licences, not legal advice. If any upstream author se
 - HdrHistogram is used in both models.
 - The output header names the active model, because closed-loop latency is **not** CO-corrected and must not be compared with `-R` results.
 - All timing moves to a monotonic clock.
+- **`-R` schedules sends to about 0.1 ms** (wrk2 rounds to whole milliseconds and adds 0.5 ms). Linux ≥ 5.11 waits with `epoll_pwait2` and no timer slack; macOS and FreeBSD use kqueue's nanosecond timeouts. Windows and older Linux wait in whole milliseconds and poll the last 0.1 ms (Windows timer resolution is raised to 1 ms). `WPERFK_NO_EPOLL_PWAIT2=1` forces that path on Linux for testing. Sends due within 0.1 ms of each other share one wakeup: at 20k req/s per thread this costs about 25% more CPU than wrk2, in exchange for schedules ten times tighter.
+- **Corrected latency counts the server's delays, not wperfk's.** A request starts at its scheduled time when the server made it late (the connection was still waiting for the previous response, or still connecting). When the connection was free on time, it starts at the actual send, so the client's own lateness (timer granularity, a busy CPU) is never reported as server latency. That lateness shows up in `schedule_lag_max_us` and `rate_achieved_pct` instead.
 
 **Lua API**: the union of wrk and wrk2, with no changes to existing hooks:
 `setup`, `init`, `request`, `response`, `delay`, `done`, `wrk.format`, `wrk.lookup`, `wrk.connect`, `wrk.time_us`, `thread:get/set/stop`, `stats(p)`.
@@ -311,7 +313,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P13 | Tests: a stalling server that proves the CO correction, unit tests (`make check`), libFuzzer targets in CI; fixes for what fuzzing found | ✅ done |
 | P14 | Connection lifecycle: idle closes reconnect instead of counting as errors, `--no-keepalive`, connect/TLS timing, `--source-ip`; fixes for silent refused connects, false timeouts and stale state after a reconnect | ✅ done |
 | P15 | `bench/` harness and CI gate against wrk and wrk2 (`bench/bench.py`); closed-loop connections open directly, removing a server-idle gap from 1000 connections | ✅ done |
-| P16 | Microsecond send scheduling in `-R` mode (corrected latency currently includes up to ~1 ms of timer slop, as in wrk2) | planned |
+| P16 | Microsecond send scheduling in `-R` mode (`epoll_pwait2`, kqueue, a 1 ms fallback), and corrected latency that counts only server-caused delay. At 10k req/s, corrected p50 went from 1.03 ms (wrk2 too) to 58 µs | ✅ done |
 | P17 | HTTP/1.1 pipelining for every request source (`-p` with `--targets` and Lua `request()`) | planned |
 | P18 | Load shapes: `--stages` for rate and connections | planned |
 | P19 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |

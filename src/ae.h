@@ -69,8 +69,7 @@ typedef struct aeFileEvent {
 /* Time event structure */
 typedef struct aeTimeEvent {
     long long id; /* time event identifier. */
-    long when_sec; /* seconds */
-    long when_ms; /* milliseconds */
+    long long when_us; /* deadline, monotonic microseconds (aeNowUs) */
     aeTimeProc *timeProc;
     aeEventFinalizerProc *finalizerProc;
     void *clientData;
@@ -105,6 +104,23 @@ int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask,
         aeFileProc *proc, void *clientData);
 void aeDeleteFileEvent(aeEventLoop *eventLoop, int fd, int mask);
 int aeGetFileEvents(aeEventLoop *eventLoop, int fd);
+long long aeNowUs(void);
+
+/* Millisecond-only backends (epoll without epoll_pwait2, wepoll): wait timeout,
+ * rounded so that only the last AE_SPIN_US are polled without blocking. A wait
+ * may end up to 1 ms late; wperfk keeps that lateness out of its latency. */
+#define AE_SPIN_US 100
+/* Timers due within this window fire together (one wakeup, not several). */
+#define AE_TIMER_WINDOW_US 100
+static inline int aeTimeoutMs(struct timeval *tvp) {
+    if (!tvp) return -1;
+    long long us = (long long) tvp->tv_sec * 1000000 + tvp->tv_usec;
+    if (us <= AE_SPIN_US) return 0;
+    return us < 1000 ? 1 : (int) (us / 1000);
+}
+long long aeCreateTimeEventUs(aeEventLoop *eventLoop, long long microseconds,
+        aeTimeProc *proc, void *clientData,
+        aeEventFinalizerProc *finalizerProc);
 long long aeCreateTimeEvent(aeEventLoop *eventLoop, long long milliseconds,
         aeTimeProc *proc, void *clientData,
         aeEventFinalizerProc *finalizerProc);

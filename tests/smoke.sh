@@ -188,6 +188,10 @@ reset
 expect co-corrected     "d['latency']['p99']>=800000 and d['latency']['p90']>=300000 and d['latency_uncorrected']['p99']<300000 and d['latency_uncorrected']['max']>=900000" \
        -t1 -c1 -d4s -R100 $B/stall
 reset
+# the same with millisecond-only timers (the path Windows and old kernels take)
+WPERFK_NO_EPOLL_PWAIT2=1 expect co-corrected-mstimers "d['latency']['p99']>=800000 and d['latency']['p90']>=300000 and d['latency_uncorrected']['p99']<300000" \
+       -t1 -c1 -d4s -R100 $B/stall
+reset
 expect co-closed-loop   "d['mode']=='closed' and d['latency']['max']>=900000 and d['latency']['p99']<300000" \
        -t1 -c1 -d4s $B/stall
 

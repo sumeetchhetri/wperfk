@@ -30,6 +30,10 @@
 
 
 #include <sys/epoll.h>
+#include <sys/syscall.h>
+#include <errno.h>
+#include <time.h>
+#include <stdlib.h>
 
 typedef struct aeApiState {
     int epfd;
@@ -104,8 +108,25 @@ static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) {
     aeApiState *state = eventLoop->apidata;
     int retval, numevents = 0;
 
-    retval = epoll_wait(state->epfd,state->events,eventLoop->setsize,
-            tvp ? (tvp->tv_sec*1000 + tvp->tv_usec/1000) : -1);
+    retval = -2;
+#ifdef __NR_epoll_pwait2
+    /* Linux >= 5.11: nanosecond timeout. Without it (older kernel, or a
+     * seccomp profile that refuses it) wait whole milliseconds (aeTimeoutMs). */
+    static int have_pwait2 = -1;   /* -1: not decided yet */
+    if (have_pwait2 == -1)         /* WPERFK_NO_EPOLL_PWAIT2: test the fallback */
+        have_pwait2 = getenv("WPERFK_NO_EPOLL_PWAIT2") == NULL;
+    if (tvp && have_pwait2) {
+        struct timespec ts = { tvp->tv_sec, tvp->tv_usec * 1000 };
+        retval = syscall(__NR_epoll_pwait2, state->epfd, state->events,
+                         eventLoop->setsize, &ts, NULL, 0);
+        if (retval == -1 && (errno == ENOSYS || errno == EPERM)) {
+            have_pwait2 = 0;
+            retval = -2;
+        }
+    }
+#endif
+    if (retval == -2)
+        retval = epoll_wait(state->epfd,state->events,eventLoop->setsize,aeTimeoutMs(tvp));
     if (retval > 0) {
         int j;
 

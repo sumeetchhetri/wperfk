@@ -59,6 +59,7 @@
 #define MAX_SOURCE_IPS 64
 #define LIMITS_INTERVAL_MS 100
 #define HIST_MAX_TOTAL (INT64_C(1) << 48)   // merge: largest accepted request count
+#define SEND_WINDOW_US 100     // -R: sends due this soon go out now (see usec_to_next_send)
 #define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
 
 typedef struct {
@@ -124,6 +125,8 @@ typedef struct connection {
     buffer body;
     char buf[RECVBUF];
     uint64_t actual_latency_start;
+    uint64_t corrected_start; // -R: where corrected latency starts for this batch
+    uint64_t idle_since;      // -R: when the connection last became free to send
     bool has_pending;
     bool delayed;
     bool caught_up;

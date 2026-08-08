@@ -492,6 +492,12 @@ void *thread_main(void *arg) {
     thread *thread = arg;
     aeEventLoop *loop = thread->loop;
 
+#ifdef __linux__
+    // Timed waits may otherwise wake up to 50 us late (default timer slack),
+    // and in -R mode that lateness is reported as latency.
+    prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
+#endif
+
     thread->cs = zcalloc(thread->connections * sizeof(connection));
     tinymt64_init(&thread->rand, time_us());
     hdr_init(1, MAX_LATENCY, 3, &thread->latency_histogram);
@@ -779,7 +785,10 @@ static uint64_t usec_to_next_send(connection *c) {
 
     bool send_now = true;
 
-    if (next_start_time > now) {
+    // Due within SEND_WINDOW_US counts as due: one wakeup then serves every send
+    // that close, instead of one wakeup per send (-R CPU cost). A send can go
+    // out up to that much early; its latency is then measured from the send.
+    if (next_start_time > now + SEND_WINDOW_US) {
         // We are on pace. Indicate caught_up and don't send now.
         c->caught_up = true;
         send_now = false;
@@ -819,8 +828,9 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
     // or a request is in flight (response_complete restarts it).
     if (!c->connected || c->has_pending) return AE_NOMORE;
     uint64_t time_usec_to_wait = usec_to_next_send(c);
-    if (time_usec_to_wait) {
-        return round((time_usec_to_wait / 1000.0L) + 0.5); /* don't send, wait */
+    if (time_usec_to_wait) {   // not yet: wait the exact remainder (re-arming returns ms)
+        aeCreateTimeEventUs(loop, time_usec_to_wait, delay_request, c, NULL);
+        return AE_NOMORE;
     }
     aeCreateFileEvent(c->thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
     return AE_NOMORE;
@@ -895,9 +905,7 @@ static int response_complete(llhttp_t *parser) {
     // start time based on the completion count of these individual pipelined
     // requests we can easily end up "gifting" them time and seeing
     // negative latencies.
-    uint64_t expected_latency_start = cfg.rate
-            ? c->thread_start + (c->complete_at_last_batch_start / c->throughput)
-            : c->actual_latency_start;
+    uint64_t expected_latency_start = cfg.rate ? c->corrected_start : c->actual_latency_start;
 
     int64_t expected_latency_timing = now - expected_latency_start;
 
@@ -928,6 +936,7 @@ static int response_complete(llhttp_t *parser) {
 
     if (--c->pending == 0) {
         c->has_pending = false;
+        c->idle_since  = now;
         aeCreateFileEvent(thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
     }
 
@@ -973,8 +982,10 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
         case ERROR: goto error;
         case RETRY: return;
     }
-    if (cfg.ctx) hdr_record_value(thread->tls_histogram, time_us() - c->tcp_at);
-    c->connected = true;
+    uint64_t now = time_us();
+    if (cfg.ctx) hdr_record_value(thread->tls_histogram, now - c->tcp_at);
+    c->connected  = true;
+    c->idle_since = now;
 
     llhttp_init(&c->parser, HTTP_RESPONSE, &parser_settings);
     llhttp_set_lenient_optional_cr_before_lf(&c->parser, 1); // http_parser accepted bare LF
@@ -1004,12 +1015,10 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
     if (!c->written) {
         uint64_t time_usec_to_wait = usec_to_next_send(c);
         if (time_usec_to_wait) {
-            int msec_to_wait = round((time_usec_to_wait / 1000.0L) + 0.5);
-
-            // Not yet time to send. Delay:
+            // Not yet time to send: wait exactly that long. (wrk2 rounded up
+            // to whole ms plus 0.5, and the lateness showed up as latency.)
             aeDeleteFileEvent(loop, fd, AE_WRITABLE);
-            aeCreateTimeEvent(
-                    thread->loop, msec_to_wait, delay_request, c, NULL);
+            aeCreateTimeEventUs(thread->loop, time_usec_to_wait, delay_request, c, NULL);
             return;
         }
         if (cfg.delay && !c->delayed) {
@@ -1039,6 +1048,17 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
             c->actual_latency_start = c->start;
             c->complete_at_last_batch_start = c->complete;
             c->has_pending = true;
+            if (cfg.rate) {
+                // Corrected latency starts at the schedule when the server made
+                // this send late (the connection was still busy, or not yet
+                // connected, at its scheduled time): that is the queueing
+                // coordinated omission would hide. If the connection was free
+                // on time, any lateness is this client's own (timer granularity,
+                // CPU): it starts at the actual send, and shows in the schedule
+                // lag and achieved rate instead.
+                uint64_t expected = c->thread_start + c->complete_at_last_batch_start / c->throughput;
+                c->corrected_start = c->idle_since <= expected ? c->start : expected;
+            }
         }
         c->pending = cfg.pipeline;
     }

@@ -87,7 +87,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 
 | Phase | wperfk feature | GATF uses it for | Draft contract |
 |---|---|---|---|
-| P16 | Microsecond send scheduling in `-R` mode | Trustworthy sub-millisecond latency SLOs: today about 0.8 ms of corrected p50 is wperfk's own timer granularity (wrk2 has the same flaw) | No interface change; corrected latency drops to the true value |
+| P16 ✅ | Microsecond send scheduling in `-R` mode | Trustworthy sub-millisecond latency SLOs (before P16, about 0.8 ms of corrected p50 was wperfk's own timer granularity, as in wrk2) | No interface change. Corrected latency counts only server-caused delay; client lateness is in `schedule_lag_max_us` and `rate_achieved_pct` |
 | P17 | Pipelining for `--targets` and Lua `request()` | Pipelined replays of flows (Flow → load) | `-p N` works with any request source; the "-p ignored" warning goes away |
 | P18 | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,10s:5000,30s:0` = duration:target rate, linear ramp to each target (rate mode); the same with connections in closed mode. `--json` gains `stages[]` with per-stage stats |
 | P19 | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr): one JSON line per interval (default 1 s) with counts, errors and an encoded HdrHistogram. Lines from N nodes merge exactly |
@@ -157,4 +157,4 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 - Use `rate` (open loop) for latency SLOs. Closed loop measures what the client could do, and hides queueing (coordinated omission).
 - If `rate_limited_by` is `connections`, the test was limited by the client, not the server. Raise `connections`.
 - Compare numbers within one engine. wperfk, vegeta and autocannon measure differently.
-- Until P16, sub-millisecond latencies from wperfk in `rate` mode are inflated by up to ~1 ms of its own timer granularity. Closed-loop and uncorrected latencies are not affected.
+- With wperfk before P16 (and with wrk2), sub-millisecond latencies in `rate` mode are inflated by up to ~1 ms of the tool's own timer granularity. From P16 they are not, but check `rate_achieved_pct` and `schedule_lag_max_us`: a client that falls behind its schedule shows there, not in the latency.
