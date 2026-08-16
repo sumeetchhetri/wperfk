@@ -46,18 +46,10 @@ function wrk.init(args)
          wrk.fail("--targets cannot be combined with a script that defines request()")
       end
       local reqs = wrk.load_targets(wrk.targets_file)
-      local n, i, p = #reqs, 0, (wrk.pipeline or 1)
-      _G.request = function()
-         if p == 1 then
-            i = i % n + 1
-            return reqs[i]
-         end
-         local batch = {}
-         for k = 1, p do
-            i = i % n + 1
-            batch[k] = reqs[i]
-         end
-         return table.concat(batch)
+      local n, i = #reqs, 0
+      _G.request = function()   -- one target per call; -p batches them (in C)
+         i = i % n + 1
+         return reqs[i]
       end
       return
    end

@@ -156,7 +156,7 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 |---|---|
 | `-t -c -d -s -H -L/--latency -U -B --timeout` | Same as wrk / wrk2 |
 | `-R, --rate <N>` | Constant rate: `2000`, `50/1s`, `3000/1m`, `5/100ms` (≥ 1 req/s). Omit for closed-loop max throughput |
-| `-p, --pipeline <N>` | Pipeline N requests per connection (no Lua needed) |
+| `-p, --pipeline <N>` | Pipeline N requests per connection, written in one go: works with a static request, `--targets` (N consecutive targets per batch) and a Lua `request()` (called N times per batch). A `request()` that already returns several requests (like `scripts/pipeline.lua`) keeps its own batch, and `-p` is ignored with a warning |
 | `--no-keepalive` | Open a new connection for every request (sends `Connection: close` unless you set `Connection`). Not with `-p` |
 | `--source-ip <IPs>` | Bind new connections to these local addresses, round-robin, comma-separated. Each connection uses one of the target's address family. On Linux, `IP_BIND_ADDRESS_NO_PORT` lets one address carry more than 64k connections |
 | `-n, --requests <N>` | Stop after exactly N responses. Without `-d`, there is no time limit |
@@ -314,7 +314,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P14 | Connection lifecycle: idle closes reconnect instead of counting as errors, `--no-keepalive`, connect/TLS timing, `--source-ip`; fixes for silent refused connects, false timeouts and stale state after a reconnect | ✅ done |
 | P15 | `bench/` harness and CI gate against wrk and wrk2 (`bench/bench.py`); closed-loop connections open directly, removing a server-idle gap from 1000 connections | ✅ done |
 | P16 | Microsecond send scheduling in `-R` mode (`epoll_pwait2`, kqueue, a 1 ms fallback), and corrected latency that counts only server-caused delay. At 10k req/s, corrected p50 went from 1.03 ms (wrk2 too) to 58 µs | ✅ done |
-| P17 | HTTP/1.1 pipelining for every request source (`-p` with `--targets` and Lua `request()`) | planned |
+| P17 | HTTP/1.1 pipelining for every request source: `-p` with Lua `request()` (it was dropped) and `--targets` (it worked, but warned that it didn't) | ✅ done |
 | P18 | Load shapes: `--stages` for rate and connections | planned |
 | P19 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |
 | P20 | Per-target statistics | planned |

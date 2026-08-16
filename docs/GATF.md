@@ -88,7 +88,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 | Phase | wperfk feature | GATF uses it for | Draft contract |
 |---|---|---|---|
 | P16 ✅ | Microsecond send scheduling in `-R` mode | Trustworthy sub-millisecond latency SLOs (before P16, about 0.8 ms of corrected p50 was wperfk's own timer granularity, as in wrk2) | No interface change. Corrected latency counts only server-caused delay; client lateness is in `schedule_lag_max_us` and `rate_achieved_pct` |
-| P17 | Pipelining for `--targets` and Lua `request()` | Pipelined replays of flows (Flow → load) | `-p N` works with any request source; the "-p ignored" warning goes away |
+| P17 ✅ | Pipelining for `--targets` and Lua `request()` | Pipelined replays of flows (Flow → load) | `-p N` works with any request source; the "-p ignored" warning goes away |
 | P18 | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,10s:5000,30s:0` = duration:target rate, linear ramp to each target (rate mode); the same with connections in closed mode. `--json` gains `stages[]` with per-stage stats |
 | P19 | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr): one JSON line per interval (default 1 s) with counts, errors and an encoded HdrHistogram. Lines from N nodes merge exactly |
 | P20 | Per-target stats | Per-endpoint SLOs (Δ169 "per endpoint") and reports | `--json` gains `targets[{method, url, requests, errors, latency{…}}]` when `--targets` is used |

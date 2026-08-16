@@ -25,7 +25,7 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 | Open loop (constant rate) | ✓ `-R` | ✗ | ✓ | ✓ `-q` | ✓ | ✓ `-r` | ✓ | ✓ (arrival-rate) | ✓ | ◐ (per-user pacing) | ◐ (plugin / 5.5+) |
 | CO-corrected latency | ✓ | ✗ | ✓ | ◐ `--latency-correction` | ◐ open model only | ✗ | ✗ | ◐ open model + `dropped_iterations` | ◐ open model | ✗ | ✗ |
 | Ramps / stages | **✗** | ✗ | ✗ | ✗ | ◐ (linear, sine pacers) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
-| HTTP/1.1 pipelining | ✓ `-p` | via Lua | via Lua | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
+| HTTP/1.1 pipelining | ✓ `-p` (any request source) | via Lua | via Lua | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | HTTP/2 | **✗** | ✗ | ✗ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ◐ | ◐ |
 | HTTP/3 | ✗ | ✗ | ✗ | ◐ experimental | ✗ | ✗ | ✓ | ◐ extension? | ✗ | ✗ | ◐ plugin |
 | WebSocket / gRPC | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ / ✓ | ✓ / ◐ | ◐ | ◐ |
@@ -63,7 +63,7 @@ Ranked by how often the gap makes someone choose another tool.
 |---|---|---|---|---|
 | G1 | **No HTTP/2 (or h2c), no HTTP/3** | oha, vegeta, h2load, k6, Gatling; HTTP/3: h2load, oha (experimental) | Most production APIs behind ALBs, CDNs and Envoy speak h2, and CDNs increasingly offer h3. This is the most common reason to pick oha over wrk today. | HTTP/2: nghttp2 (MIT) in non-blocking callback mode, driven by `ae`; one session per connection; `-p N` becomes max concurrent streams; ALPN, or `--h2c` for prior knowledge. HTTP/3: ngtcp2 + nghttp3 (MIT) on OpenSSL 3.5's QUIC API, UDP sockets in the same event loop (wepoll on Windows). No framers of our own. |
 | G20 ✅ P16 | **Millisecond send timers in `-R` mode** (found by P15) | oha schedules in µs | At 1000 req/s, wperfk's corrected p50 is 994 µs against 183 µs uncorrected, and oha reports ~150 µs on the same server: about 0.8 ms of "latency" is the tool's own timer rounding. wrk2 has the same flaw. For a tool whose point is correct latency, this is the most important gap left. | µs deadlines in `ae`: `epoll_pwait2` (Linux ≥ 5.11, ns timeout), kqueue's `timespec`, and on wepoll/older kernels sleep to the last ms then finish with a short spin. Measure the slop itself in a test. |
-| G19 | **Pipelining only for static requests** | none in class A (wrk needs a script) | `-p` is dropped with `--targets` or any Lua `request()` (warning: "-p ignored"), so pipelined replays of real traffic are impossible. | Ask `request()` N times per batch and write the batch at once; keep the batch latency rules wrk2 already has. |
+| G19 ✅ P17 | **Pipelining only for static requests** | none in class A (wrk needs a script) | `-p` was dropped with any Lua `request()` (warning: "-p ignored"); with `--targets` it did work, but printed the same warning. Pipelined scripted traffic was impossible. | Ask `request()` N times per batch and write the batch at once; keep the batch latency rules wrk2 already has. |
 | G2 | **No load shapes (only constant `-R`)** | k6, Gatling, Locust, vegeta (pacers) | Step and ramp tests find the knee of the latency curve. That is the most common question a load test answers. | `--stages 30s:100,2m:5000,30s:0` (rate) and the same for `-c` in closed mode. wrk2 schedules per connection (`R/c` per connection), so make the per-connection schedule a function of elapsed time. Phase markers go in `--json` and the time series. |
 | G3 ✅ P12 | **No SLO thresholds** | k6 thresholds, Gatling assertions | `--expect-*` checks correctness, not performance. CI pipelines need "fail if p99 > 250 ms". This is k6's main CI feature. | `--threshold 'p99<250ms' --threshold 'errors<0.1%' --threshold 'rps>900'`. Evaluate against the existing HdrHistograms. Exit code 4. Optional `abort` to stop early, like k6's `abortOnFail`. Little code. |
 | G4 ✅ P12 | **No warning when the target rate is not reached** | k6 (`dropped_iterations`) | With `-R 50000 -c 10`, the schedule falls behind. The latency is correctly inflated, but nothing tells the user why. People blame the server. | Track scheduled vs sent per connection. Report `rate_achieved` and `schedule_lag_max` in text and JSON. Warn when achieved < 95% of target or lag > 1 s, and suggest raising `-c`. |
@@ -107,7 +107,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P14 | Connection lifecycle: idle-close reconnects, `--no-keepalive`, connect/TLS histograms, `--source-ip`; refused-connect, timeout and reconnect-state fixes | G11 | ✅ |
 | P15 | `bench/` harness, CI gate against wrk and wrk2; fix for the closed-loop server-idle gap at ≥ 1000 connections | G9 | ✅ |
 | P16 | Microsecond send scheduling; corrected latency counts only server-caused delay | G20 | ✅ |
-| P17 | Pipelining for every request source | G19 | |
+| P17 | Pipelining for every request source | G19 | ✅ |
 | P18 | `--stages` for rate and connections (what GATF's open-model stages drive) | G2 | |
 | P19 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | |
 | P20 | Per-target stats in `--json` | G6 | |

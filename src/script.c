@@ -250,6 +250,31 @@ void script_request(lua_State *L, char **buf, size_t *len) {
     lua_pop(L, pop);
 }
 
+// -p with a dynamic request(): call it n times and write the batch at once.
+void script_request_batch(lua_State *L, char **buf, size_t *len, uint64_t n) {
+    size_t total = 0, cap = *len;   // *buf holds the previous batch: reuse it
+    for (uint64_t i = 0; i < n; i++) {
+        size_t l;
+        int pop = 1;
+        lua_getglobal(L, "request");
+        if (!lua_isfunction(L, -1)) {
+            lua_getglobal(L, "wrk");
+            lua_getfield(L, -1, "request");
+            pop += 2;
+        }
+        lua_call(L, 0, 1);
+        const char *str = lua_tolstring(L, -1, &l);
+        if (total + l > cap || !*buf) {
+            cap = (total + l) * 2;
+            *buf = realloc(*buf, cap);
+        }
+        memcpy(*buf + total, str, l);
+        total += l;
+        lua_pop(L, pop);
+    }
+    *len = total;
+}
+
 void script_response(lua_State *L, int status, buffer *headers, buffer *body) {
     lua_getglobal(L, "response");
     lua_pushinteger(L, status);

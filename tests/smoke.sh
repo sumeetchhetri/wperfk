@@ -228,6 +228,30 @@ for bad in "--source-ip ::1" "--source-ip nope" "--source-ip 127.0.0.1:80" "--no
   if [ $rc -eq 1 ]; then echo "ok   lifecycle-invalid $bad"; else echo "FAIL lifecycle-invalid $bad rc=$rc"; fail=1; fi
 done
 
+# P17: -p batches any request source. pipecount.py reports how many requests
+# arrived in the first read of a connection: a batch is written in one go.
+pipecount() {   # name expected-count expected-warnings wperfk-args...
+  local name=$1 want=$2 warns=$3 port=18310; shift 3
+  $PY tests/pipecount.py $port > "$tmp/pc.out" & local pc=$!
+  sleep 0.4
+  "$BIN" -t1 -c1 -d1s "$@" http://127.0.0.1:$port/ > "$tmp/pc.log" 2>&1
+  wait $pc
+  local got w; got=$(tr -d '\r\n' < "$tmp/pc.out"); w=$(grep -c 'warning: -p' "$tmp/pc.log")
+  if [ "$got" = "$want" ] && [ "$w" = "$warns" ]; then echo "ok   $name"
+  else echo "FAIL $name: $got requests in the first read (want $want), $w -p warnings (want $warns)"; fail=1; fi
+}
+printf 'GET http://127.0.0.1:18310/a\n\nGET http://127.0.0.1:18310/b\n' > "$tmp/pc-targets.txt"
+pipecount pipeline-targets 4 0 -p 4 --targets "$tmp/pc-targets.txt"
+pipecount pipeline-dynamic 4 0 -p 4 -s scripts/counter.lua
+pipecount pipeline-static  5 0 -p 5
+pipecount pipeline-script  3 1 -p 2 -s scripts/pipeline.lua   # request() pipelines itself: -p ignored
+# end to end: every pipelined response is paired with its request
+# (counter.lua requests /0, /1, ...: the test server answers /204 with 204)
+expect pipeline-dynamic-run "d['pipeline']==4 and d['requests']>20 and d['errors']['total']==0 and set(d['status_codes'])<={'200','204'}" \
+       -t1 -c2 -d1s -p 4 -s scripts/counter.lua $B
+expect pipeline-targets-rate "d['pipeline']==4 and d['errors']['total']==0 and d['rate_achieved_pct']>80" \
+       -t1 -c2 -d2s -R 200 -p 4 --targets "$tmp/targets.txt"
+
 PROM=18990
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!
 sleep 1.5

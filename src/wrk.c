@@ -21,6 +21,7 @@ static struct config {
     bool     latency;
     bool     u_latency;
     bool     dynamic;
+    uint64_t batch;      // >1: request() is called this many times per write (-p)
     bool     record_all_responses;
     bool     json;
     bool     delay;
@@ -266,10 +267,17 @@ int main(int argc, char **argv) {
                 exit(1);
             }
             uint64_t pipeline = cfg.pipeline;
-            cfg.pipeline = script_verify_request(t->L);
-            cfg.dynamic = !script_is_static(t->L);
-            if (pipeline > 1 && cfg.dynamic) {
-                fprintf(stderr, "warning: -p ignored, script defines request()\n");
+            uint64_t per_call = script_verify_request(t->L);   // requests in one request() result
+            cfg.dynamic  = !script_is_static(t->L);
+            cfg.pipeline = per_call;
+            if (cfg.dynamic && pipeline > 1) {
+                if (per_call == 1) {        // request() returns one: batch -p of them
+                    cfg.batch    = pipeline;
+                    cfg.pipeline = pipeline;
+                } else if (per_call != pipeline) {
+                    fprintf(stderr, "warning: -p %"PRIu64" ignored: request() already returns %zu"
+                            " pipelined requests\n", pipeline, (size_t) per_call);
+                }
             }
             cfg.delay = script_has_delay(t->L);
             if (cfg.delay && cfg.rate) {
@@ -1035,7 +1043,8 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
     }
 
     if (!c->written && cfg.dynamic) {
-        script_request(thread->L, &c->request, &c->length);
+        if (cfg.batch > 1) script_request_batch(thread->L, &c->request, &c->length, cfg.batch);
+        else               script_request(thread->L, &c->request, &c->length);
     }
 
     char  *buf = c->request + c->written;
