@@ -149,17 +149,17 @@ static void test_thresholds(void) {
 static void test_rate_report(void) {
     int64_t fast[] = { 1000, 1000, 1000 }, slow[] = { 50000, 50000, 50000 };
     struct hdr_histogram *f = hist(fast, 3), *s = hist(slow, 3);
-    rate_report rr = make_rate_report(100, 200, 2000000, 10, f, 4, 1);
+    rate_report rr = make_rate_report(100, 200, 200, 10, f, 4, 1);
     CHECK(rr.achieved_pct > 99.9 && rr.achieved_pct < 100.1 && !strcmp(rr.limited_by, "none"));
-    rr = make_rate_report(200, 80, 2000000, 10, s, 2, 1);    // 2 x 50 ms carry 40 req/s
+    rr = make_rate_report(200, 80, 400, 10, s, 2, 1);    // 2 x 50 ms carry 40 req/s
     CHECK(rr.achieved_pct > 19.9 && rr.achieved_pct < 20.1 && !strcmp(rr.limited_by, "connections"));
-    rr = make_rate_report(200, 80, 2000000, 10, s, 2, 8);    // pipelining lifts the cap to 320
+    rr = make_rate_report(200, 80, 400, 10, s, 2, 8);    // pipelining lifts the cap to 320
     CHECK(!strcmp(rr.limited_by, "unknown"));
-    rr = make_rate_report(200, 80, 2000000, 10, f, 2, 1);    // connections could carry 2000
+    rr = make_rate_report(200, 80, 400, 10, f, 2, 1);    // connections could carry 2000
     CHECK(!strcmp(rr.limited_by, "unknown"));
-    rr = make_rate_report(200, 80, 2000000, 10, s, 2, 0);    // merged results: cause unknown
+    rr = make_rate_report(200, 80, 400, 10, s, 2, 0);    // merged results: cause unknown
     CHECK(!strcmp(rr.limited_by, "unknown"));
-    rr = make_rate_report(0, 80, 2000000, 10, s, 2, 1);      // closed loop
+    rr = make_rate_report(0, 80, 0, 10, s, 2, 1);      // closed loop
     CHECK(!strcmp(rr.limited_by, "none"));
 }
 
@@ -349,6 +349,43 @@ static void test_timer_precision(void) {
     CHECK(median <= limit);
 }
 
+static bool close_to(double a, double b, double tol) { return fabs(a - b) <= tol; }
+
+static void test_stages(void) {
+    stage_plan p;
+    // ramp 0 -> 100 req/s over 10 s, hold 100 for 10 s, step to 300 for 5 s, down to 0 over 5 s
+    CHECK(!stages_parse(&p, "10s:100,10s:100,0s:300,5s:300,5s:0"));
+    CHECK(p.count == 5 && !p.conns && p.total_us == 30000000 && p.max == 300);
+    CHECK(close_to(stages_value_at(&p, 5000000), 50, 1e-9));
+    CHECK(close_to(stages_value_at(&p, 15000000), 100, 1e-9));
+    CHECK(close_to(stages_value_at(&p, 21000000), 300, 1e-9));
+    CHECK(close_to(stages_value_at(&p, 27500000), 150, 1e-9));
+    // scheduled requests: areas 500 + 1000 + 0 + 1500 + 750
+    CHECK(close_to(stages_scheduled(&p, 10000000), 500, 1e-6));
+    CHECK(close_to(stages_scheduled(&p, 20000000), 1500, 1e-6));
+    CHECK(close_to(stages_scheduled(&p, 30000000), 3750, 1e-6));
+    CHECK(close_to(stages_scheduled(&p, 5000000), 125, 1e-6));          // 0.5 * 5 s * 50 req/s
+    // time_of inverts scheduled, on rising, flat, step and falling stages
+    double ns[] = { 0.5, 125, 499.9, 500, 1000, 1499, 1500, 2000, 2999, 3000, 3500, 3749 };
+    for (int i = 0; i < (int) (sizeof(ns) / sizeof(ns[0])); i++) {
+        uint64_t t = stages_time_of(&p, ns[i]);
+        if (!close_to(stages_scheduled(&p, t), ns[i], 0.01)) printf("time_of(%.1f) = %"PRIu64" us\n", ns[i], t);
+        CHECK(close_to(stages_scheduled(&p, t), ns[i], 0.01));
+    }
+    CHECK(stages_time_of(&p, 3750) == STAGES_NEVER);                 // past the plan: never due
+    CHECK(stages_index_at(&p, 0) == 0 && stages_index_at(&p, 19999999) == 1 && stages_index_at(&p, 20000000) == 3);
+
+    CHECK(!stages_parse(&p, "30s:200c,1m:200c,10s:0c"));
+    CHECK(p.conns && p.max == 200 && close_to(stages_value_at(&p, 15000000), 100, 1e-9));
+    const char *bad[] = { "", "30s", "30s:", ":100", "30x:100", "30s:-1", "30s:100,10s:5c", "30s:1.5c",
+                          "0s:100", "30s:0", "30s:100q", "1k:5", NULL };
+    for (const char **b = bad; *b; b++) {
+        int rc = stages_parse(&p, *b);
+        if (!rc) printf("accepted bad stages '%s'\n", *b);
+        CHECK(rc);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     test_scan_rate();
@@ -357,6 +394,7 @@ int main(int argc, char **argv) {
     test_resolve();
     test_thresholds();
     test_rate_report();
+    test_stages();
     test_hist_files(dir);
     test_merge_repeat(dir);
 #ifdef _WIN32

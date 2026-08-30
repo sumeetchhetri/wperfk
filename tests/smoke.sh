@@ -252,6 +252,29 @@ expect pipeline-dynamic-run "d['pipeline']==4 and d['requests']>20 and d['errors
 expect pipeline-targets-rate "d['pipeline']==4 and d['errors']['total']==0 and d['rate_achieved_pct']>80" \
        -t1 -c2 -d2s -R 200 -p 4 --targets "$tmp/targets.txt"
 
+# P18: --stages. Rate stages complete exactly the requests their ramps schedule
+# (areas: 50, 100, 0 for the step, 200); per-stage stats; achieved from the curve.
+expect stages-rate      "d['mode']=='rate' and [s['requests'] for s in d['stages']]==[50,100,0,200] and min(s['achieved_pct'] or 100 for s in d['stages'])>=95 and d['errors']['total']==0 and d['rate_achieved_pct']>=95" \
+       -t1 -c4 --stages 1s:100,1s:100,0s:200,1s:200 --threshold 'achieved>=90%' $B
+expect stages-conns     "d['mode']=='closed' and d['connections']==4 and d['errors']['total']==0 and all(s['requests']>0 for s in d['stages'] if s['duration_s']>0) and d['stages'][1]['achieved_pct'] is None" \
+       -t2 --stages 0s:4c,1s:4c,0s:2c,1s:2c $B
+if [ "$(uname -s)" = Linux ]; then   # the ramp really closes connections: 6 open, then 2
+  "$BIN" -t2 --stages 0s:6c,2s:6c,0s:2c,2s:2c http://127.0.0.1:$HTTP/ >/dev/null 2>&1 & st=$!
+  hexport=$(printf '%04X' $HTTP)
+  open_now() { awk -v p=":$hexport" '$3 ~ p"$" && $4 == "01"' /proc/net/tcp | wc -l; }
+  sleep 1; n1=$(open_now); sleep 2; n2=$(open_now); wait $st
+  if [ "$n1" = 6 ] && [ "$n2" = 2 ]; then echo "ok   stages-conns-close"; else echo "FAIL stages-conns-close: $n1 then $n2 open (want 6 then 2)"; fail=1; fi
+fi
+"$BIN" -t1 -c2 --stages 1s:50,1s:50 --hist-out "$tmp/s1.hist" $B >/dev/null 2>&1
+"$BIN" -t1 -c2 --stages 1s:50,1s:50 --hist-out "$tmp/s2.hist" $B >/dev/null 2>&1
+"$BIN" merge --json "$tmp/s1.hist" "$tmp/s2.hist" > "$tmp/sm.json" 2>/dev/null
+if $PY -c "import json,sys;d=json.load(open(sys.argv[1]));sys.exit(0 if d['requests']==150 and d['rate_achieved_pct']>=95 else 1)" "$tmp/sm.json"
+then echo "ok   stages-merge"; else echo "FAIL stages-merge"; cat "$tmp/sm.json"; fail=1; fi
+for bad in "--stages 1s:10 -R 10" "--stages 1s:10 -d 5s" "--stages 1s:10 --warmup 1s" "--stages 1s" "--stages 1s:10,1s:5c" "--stages 1s:5c --threshold achieved>=90%"; do
+  "$BIN" -t1 -c2 $bad $B >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 1 ]; then echo "ok   stages-invalid $bad"; else echo "FAIL stages-invalid $bad rc=$rc"; fail=1; fi
+done
+
 PROM=18990
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!
 sleep 1.5

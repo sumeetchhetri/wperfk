@@ -47,6 +47,8 @@ static struct config {
     char    *unix_socket;
     char    *prometheus;
     bool     no_keepalive;
+    stage_plan stages;   // --stages (stages.count 0: none)
+    uint64_t stages_origin;
     int      source_count;
     struct sockaddr_storage source[MAX_SOURCE_IPS];
     socklen_t source_len[MAX_SOURCE_IPS];
@@ -79,6 +81,8 @@ static volatile int stopped_by = STOP_DURATION;
 static uint64_t responses_total = 0;
 static uint64_t errors_total    = 0;
 static uint64_t warmup_end      = 0;
+static struct hdr_histogram *stage_total[MAX_STAGES];   // --stages, all threads
+static uint64_t stage_req_total[MAX_STAGES];
 static int      threads_running = 0;
 static thread  *all_threads     = NULL;
 static char    *run_url         = NULL;
@@ -108,6 +112,10 @@ static void usage() {
            "                           Omit for closed-loop max throughput.     \n"
            "                           Also N/<dur>: 50/1s, 3000/1m, 5/100ms     \n"
            "    -p, --pipeline    <N>  Pipeline N requests per connection       \n"
+           "        --stages     <S>   Load shape: DUR:TARGET,... each a linear  \n"
+           "                           ramp from the previous target (from 0);  \n"
+           "                           0s steps. TARGET is req/s, or connections\n"
+           "                           with a c suffix. E.g. 30s:1k,2m:5k,30s:0  \n"
            "        --no-keepalive     New connection for every request          \n"
            "        --source-ip  <IPs> Bind connections to these local addresses,\n"
            "                           round-robin (comma-separated)             \n"
@@ -249,6 +257,7 @@ int main(int argc, char **argv) {
 
     warmup_end           = time_us() + (cfg.warmup * 1000000);
     uint64_t stop_at     = warmup_end + (cfg.duration * 1000000);
+    cfg.stages_origin    = warmup_end;   // --stages cannot have a warmup
 
     for (uint64_t i = 0; i < cfg.threads; i++) {
         thread *t = &threads[i];
@@ -256,6 +265,7 @@ int main(int argc, char **argv) {
         t->connections = connections;
         t->throughput = throughput;
         t->stop_at     = stop_at;
+        t->index       = i;
 
         t->L = script_create(cfg.script, url, headers);
         script_init(L, t, argc - optind, &argv[optind]);
@@ -327,7 +337,11 @@ int main(int argc, char **argv) {
     }
     printf("  %"PRIu64" threads and %"PRIu64" connections\n",
             cfg.threads, cfg.connections);
-    if (cfg.rate) {
+    if (cfg.stages.count) {
+        printf("  Mode: %d stages, %s up to %.0f%s\n", cfg.stages.count,
+               cfg.stages.conns ? "closed loop," : "open loop (latency corrected for coordinated omission),",
+               cfg.stages.max, cfg.stages.conns ? " connections" : " req/s");
+    } else if (cfg.rate) {
         printf("  Mode: constant rate %"PRIu64" req/s (latency corrected for coordinated omission)\n", cfg.rate);
     } else {
         printf("  Mode: closed loop, max throughput (latency NOT corrected for coordinated omission)\n");
@@ -379,6 +393,11 @@ int main(int argc, char **argv) {
         hdr_add(u_latency_histogram, t->u_latency_histogram);
         hdr_add(connect_histogram, t->connect_histogram);
         hdr_add(tls_histogram, t->tls_histogram);
+        for (int s = 0; s < cfg.stages.count; s++) {
+            if (!stage_total[s]) hdr_init(1, MAX_LATENCY, 3, &stage_total[s]);
+            hdr_add(stage_total[s], t->stage_histogram[s]);
+            stage_req_total[s] += t->stage_requests[s];
+        }
     }
     conn_report cr = { .reconnects = reconnects, .connect = connect_histogram, .tls = tls_histogram };
 
@@ -441,13 +460,15 @@ int main(int argc, char **argv) {
     printf("Transfer/sec: %10sB\n", format_binary(bytes_per_s));
 
     uint64_t sched_us = stopped_by == STOP_DURATION ? MIN(runtime_us, cfg.duration * 1000000) : runtime_us;
-    rate_report rr = make_rate_report(cfg.rate, complete, sched_us, lag_max, u_latency_histogram,
+    double scheduled = cfg.stages.count ? stages_scheduled(&cfg.stages, sched_us) : cfg.rate * (sched_us / 1e6);
+    rate_report rr = make_rate_report(cfg.rate, complete, scheduled, lag_max, u_latency_histogram,
                                       cfg.connections, MAX(cfg.pipeline, 1));
     if (cfg.rate) {
         bool complete_run = stopped_by == STOP_DURATION || stopped_by == STOP_REQUESTS;
         print_rate_report(&rr, cfg.rate, u_latency_histogram, cfg.connections,
                           complete_run ? MAX(cfg.pipeline, 1) : 0);
     }
+    print_stages(stdout, false, runtime_us);
 
     run_result result = {
         .latency = latency_histogram, .requests = complete, .rps = (double) req_per_s,
@@ -473,7 +494,8 @@ int main(int argc, char **argv) {
         hist_meta m = {
             .runtime_us = runtime_us, .requests = complete, .bytes = bytes,
             .rate = cfg.rate, .threads = cfg.threads, .connections = cfg.connections,
-            .lag_max_us = lag_max, .reconnects = reconnects, .errors = errors,
+            .lag_max_us = lag_max, .reconnects = reconnects, .scheduled = cfg.rate ? scheduled : 0,
+            .errors = errors,
         };
         if (write_hist(cfg.hist_out, url, &m, status_codes, latency_histogram, u_latency_histogram,
                        connect_histogram, tls_histogram)) {
@@ -496,6 +518,57 @@ int main(int argc, char **argv) {
     return 0;
 }
 
+// --stages (rate): when this connection's k-th request is due. Connection j's k-th
+// is the run's (k*C + j)-th request, so connections are spread evenly in time.
+static uint64_t stage_due(connection *c, uint64_t k) {
+    double n = (double) k * cfg.connections + c->run_index;
+    uint64_t t = stages_time_of(&cfg.stages, n);
+    return t == STAGES_NEVER ? t : cfg.stages_origin + t;
+}
+
+// Stop exactly at the end of the run. The response and timeout checks alone could
+// let it run on for up to TIMEOUT_INTERVAL_MS when no responses were due (a low
+// -R rate, or the end of a --stages plan).
+static int stop_thread(aeEventLoop *loop, long long id, void *data) {
+    aeStop(loop);
+    return AE_NOMORE;
+}
+
+static void close_connection(thread *thread, connection *c) {
+    if (c->fd >= 0) {
+        aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
+        sock.close(c);
+        wpk_close(c->fd);
+    }
+    c->fd          = -1;
+    c->connected   = false;
+    c->has_pending = false;
+    c->in_response = false;
+    c->pending     = 0;
+    c->written     = 0;
+}
+
+// --stages (connections): open or close connections toward the target. A closing
+// connection finishes its request in flight first (response_complete closes it).
+static int stage_tick(aeEventLoop *loop, long long id, void *data) {
+    thread *thread = data;
+    uint64_t now = time_us();
+    uint64_t want = (uint64_t) floor(stages_value_at(&cfg.stages, now - cfg.stages_origin) + 0.5);
+    connection *c = thread->cs;
+    for (uint64_t i = 0; i < thread->connections; i++, c++) {
+        bool on = c->run_index < want;
+        if (on && !c->active) {
+            c->active       = true;
+            c->thread_start = now;
+            connect_socket(thread, c);
+        } else if (!on && c->active) {
+            c->active = false;
+            if (!c->has_pending && !c->in_response) close_connection(thread, c);
+        }
+    }
+    return STAGE_TICK_MS;
+}
+
 void *thread_main(void *arg) {
     thread *thread = arg;
     aeEventLoop *loop = thread->loop;
@@ -512,6 +585,7 @@ void *thread_main(void *arg) {
     hdr_init(1, MAX_LATENCY, 3, &thread->u_latency_histogram);
     hdr_init(1, MAX_LATENCY, 3, &thread->connect_histogram);
     hdr_init(1, MAX_LATENCY, 3, &thread->tls_histogram);
+    for (int s = 0; s < cfg.stages.count; s++) hdr_init(1, MAX_LATENCY, 3, &thread->stage_histogram[s]);
     thread->source_next = (uint64_t) (thread - all_threads);   // spread threads over the addresses
 
     char *request = NULL;
@@ -534,10 +608,17 @@ void *thread_main(void *arg) {
         c->catch_up_throughput = throughput * 2;
         c->complete   = 0;
         c->caught_up  = true;
-        // Rate mode: stagger connects 5 msec apart within thread (wrk2).
+        c->run_index  = i * cfg.threads + thread->index;   // interleaved: ramps spread over threads
+        c->active     = !cfg.stages.conns;
+        c->fd         = -1;
+        // Rate mode: stagger connects 5 msec apart within thread (wrk2); with --stages
+        // the schedule itself spreads the connections, so connect now.
         // Closed loop: connect now, like wrk. Zero-delay timers here left the server
         // ~25% idle from 1000 connections (P15 bench: 31k vs wrk's 41k req/s).
-        if (cfg.rate) {
+        // Connection --stages: stage_tick opens them.
+        if (cfg.stages.conns) {
+            continue;
+        } else if (cfg.rate && !cfg.stages.count) {
             aeCreateTimeEvent(loop, i * 5, delayed_initial_connect, c, NULL);
         } else {
             c->thread_start = time_us();
@@ -545,10 +626,13 @@ void *thread_main(void *arg) {
         }
     }
 
-    uint64_t stagger = cfg.rate ? thread->connections * 5 : 0;
+    uint64_t stagger = cfg.rate && !cfg.stages.count ? thread->connections * 5 : 0;
     uint64_t timeout_delay = TIMEOUT_INTERVAL_MS + stagger;
 
-    if (cfg.rate) {
+    if (cfg.stages.conns) aeCreateTimeEvent(loop, 0, stage_tick, thread, NULL);
+    // wrk2's calibration resets the histograms after 10 s: never with --stages,
+    // whose first stages would be lost.
+    if (cfg.rate && !cfg.stages.count) {
         aeCreateTimeEvent(loop, CALIBRATE_DELAY_MS + stagger, calibrate, thread, NULL);
     } else {
         thread->interval = RECORD_INTERVAL_MS;
@@ -564,6 +648,9 @@ void *thread_main(void *arg) {
     }
 
     thread->start = time_us();
+    if (thread->stop_at > thread->start) {
+        aeCreateTimeEventUs(loop, thread->stop_at - thread->start, stop_thread, thread, NULL);
+    }
     aeMain(loop);
 
     aeDeleteEventLoop(loop);
@@ -625,15 +712,14 @@ static int connect_socket(thread *thread, connection *c) {
 
 static int reconnect_socket(thread *thread, connection *c) {
     if (cfg.bailout) report_errors(thread); // every connect/read/write error path lands here
-    aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
-    sock.close(c);
-    wpk_close(c->fd);
+    close_connection(thread, c);
+    if (!c->active) return 0;               // a --stages ramp closed it
     return connect_socket(thread, c);
 }
 
 static int delayed_reconnect(aeEventLoop *loop, long long id, void *data) {
     connection *c = data;
-    connect_socket(c->thread, c);
+    if (c->active) connect_socket(c->thread, c);
     return AE_NOMORE;
 }
 
@@ -783,7 +869,8 @@ static uint64_t usec_to_next_send(connection *c) {
 
     if (!cfg.rate) return 0; // closed loop: send as soon as possible
 
-    uint64_t next_start_time = c->thread_start + (c->complete / c->throughput);
+    uint64_t next_start_time = cfg.stages.count ? stage_due(c, c->complete)
+                                                : c->thread_start + (c->complete / c->throughput);
 
     // How far this send is behind its place in the original schedule.
     thread *t = c->thread;
@@ -807,6 +894,10 @@ static uint64_t usec_to_next_send(connection *c) {
             c->caught_up = false;
             c->catch_up_start_time = now;
             c->complete_at_catch_up_start = c->complete;
+            if (cfg.stages.count) {   // catch up at twice the rate due now
+                double r = stages_value_at(&cfg.stages, now - cfg.stages_origin) / cfg.connections;
+                c->catch_up_throughput = MAX(r, 1.0) * 2 / 1e6;
+            }
         }
 
         // Figure out if it's time to send, per catch up throughput:
@@ -875,6 +966,9 @@ static int response_complete(llhttp_t *parser) {
 
     thread->complete++;
     thread->requests++;
+    int stage_now = cfg.stages.count && !thread->warming
+                  ? stages_index_at(&cfg.stages, now > cfg.stages_origin ? now - cfg.stages_origin : 0) : -1;
+    if (stage_now >= 0) thread->stage_requests[stage_now]++;
 
     if (status > 399) {
         thread->errors.status++;
@@ -954,12 +1048,18 @@ static int response_complete(llhttp_t *parser) {
 
         uint64_t actual_latency_timing = now - c->actual_latency_start;
         hdr_record_value(thread->u_latency_histogram, actual_latency_timing);
+        if (stage_now >= 0) hdr_record_value(thread->stage_histogram[stage_now], expected_latency_timing);
     }
 
     if (last) {
         stopped_by = STOP_REQUESTS;
         stop = 1;
         aeStop(thread->loop);
+    }
+
+    if (!c->active && !c->has_pending) {   // a --stages ramp is closing this connection
+        close_connection(thread, c);
+        goto done;
     }
 
 
@@ -1010,9 +1110,7 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
     // Refused or failed: retry after a pause instead of spinning on a dead server.
     thread->errors.connect++;
     if (cfg.bailout) report_errors(thread);
-    aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
-    sock.close(c);
-    wpk_close(c->fd);
+    close_connection(thread, c);
     aeCreateTimeEvent(thread->loop, CONNECT_RETRY_MS, delayed_reconnect, c, NULL);
 }
 
@@ -1065,7 +1163,8 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
                 // on time, any lateness is this client's own (timer granularity,
                 // CPU): it starts at the actual send, and shows in the schedule
                 // lag and achieved rate instead.
-                uint64_t expected = c->thread_start + c->complete_at_last_batch_start / c->throughput;
+                uint64_t expected = cfg.stages.count ? stage_due(c, c->complete_at_last_batch_start)
+                                                     : c->thread_start + c->complete_at_last_batch_start / c->throughput;
                 c->corrected_start = c->idle_since <= expected ? c->start : expected;
             }
         }
@@ -1194,6 +1293,7 @@ static struct option longopts[] = {
     { "prometheus",     required_argument, NULL, OPT_PROMETHEUS },
     { "threshold",      required_argument, NULL, OPT_THRESHOLD },
     { "no-keepalive",   no_argument,       NULL, OPT_NO_KEEPALIVE },
+    { "stages",         required_argument, NULL, OPT_STAGES },
     { "source-ip",      required_argument, NULL, OPT_SOURCE_IP },
     { NULL,             0,                 NULL,  0  }
 };
@@ -1346,6 +1446,9 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
             case OPT_NO_KEEPALIVE:
                 cfg->no_keepalive = true;
                 break;
+            case OPT_STAGES:
+                if (stages_parse(&cfg->stages, optarg)) return -1;
+                break;
             case OPT_SOURCE_IP:
                 if (parse_source_ips(cfg, optarg)) return -1;
                 break;
@@ -1387,8 +1490,19 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
 
     if (!target_url || !cfg->threads || !cfg->duration) return -1;
 
+    if (cfg->stages.count) {
+        if (cfg->rate)         { fprintf(stderr, "--stages sets the rate: drop -R (start with a 0s stage)\n"); return -1; }
+        if (cfg->duration_set) { fprintf(stderr, "--stages sets the duration: drop -d\n"); return -1; }
+        if (cfg->warmup)       { fprintf(stderr, "--stages cannot be combined with --warmup (add a first stage)\n"); return -1; }
+        cfg->duration = (cfg->stages.total_us + 999999) / 1000000;
+        if (cfg->stages.conns) {          // closed loop; connections up to the peak
+            cfg->connections = MAX((uint64_t) cfg->stages.max, cfg->threads);
+        } else {                          // open loop; -R paths run at the peak rate
+            cfg->rate = (uint64_t) ceil(cfg->stages.max);
+        }
+    }
     if (threshold_needs_rate() && !cfg->rate) {
-        fprintf(stderr, "--threshold on achieved or lag needs -R\n");
+        fprintf(stderr, "--threshold on achieved or lag needs -R (or rate --stages)\n");
         return -1;
     }
     if (cfg->no_keepalive && cfg->pipeline > 1) {
@@ -1586,8 +1700,47 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     json_latency(out, "connect", cr->connect);
     fputc(',', out);
     json_latency(out, "tls", cr->tls);
+    print_stages(out, true, runtime_us);
     thresholds_json(out);
     fprintf(out, "}\n");
+}
+
+// Per-stage results: requests completed during the stage, achieved share of the
+// requests it scheduled (rate stages), and corrected latency of those responses.
+static void print_stages(FILE *out, bool json, uint64_t runtime_us) {
+    const stage_plan *p = &cfg.stages;
+    if (json) {
+        if (!p->count) { fprintf(out, ",\"stages\":null"); return; }
+        fprintf(out, ",\"stages\":[");
+    } else if (p->count) {
+        fprintf(out, "Stages:\n   #  Duration  %-22s  Requests  Achieved       p50       p99\n",
+                p->conns ? "Connections" : "Rate (req/s)");
+    }
+    for (int i = 0; i < p->count; i++) {
+        const stage *s = &p->s[i];
+        uint64_t end = MIN(s->start_us + s->dur_us, runtime_us);
+        double due = end > s->start_us ? stages_scheduled(p, end) - stages_scheduled(p, s->start_us) : 0;
+        bool rated = !p->conns && due >= 1;
+        double pct = rated ? 100.0 * stage_req_total[i] / due : 0;
+        struct hdr_histogram *h = stage_total[i];
+        if (json) {
+            fprintf(out, "%s{\"duration_s\":%.3f,\"from\":%.2f,\"to\":%.2f,\"unit\":\"%s\","
+                         "\"requests\":%"PRIu64",\"achieved_pct\":", i ? "," : "", s->dur_us / 1e6,
+                    s->from, s->to, p->conns ? "connections" : "req/s", stage_req_total[i]);
+            if (rated) fprintf(out, "%.2f,", pct); else fprintf(out, "null,");
+            json_latency(out, "latency", h);
+            fputc('}', out);
+        } else {
+            char range[48], achieved[16];
+            snprintf(range, sizeof(range), "%.0f -> %.0f", s->from, s->to);
+            snprintf(achieved, sizeof(achieved), rated ? "%.1f%%" : "-", pct);
+            fprintf(out, "  %2d  %8s  %-22s  %8"PRIu64"  %8s  %8s  %8s\n", i + 1,
+                    format_time_s(s->dur_us / 1000000), range, stage_req_total[i], achieved,
+                    h && h->total_count ? format_time_us(hdr_value_at_percentile(h, 50)) : "-",
+                    h && h->total_count ? format_time_us(hdr_value_at_percentile(h, 99)) : "-");
+        }
+    }
+    if (json) fputc(']', out);
 }
 
 static void print_conn_line(const char *name, const char *noun, struct hdr_histogram *h) {
@@ -1608,11 +1761,10 @@ static void print_conn_report(const conn_report *cr, bool timing) {
 
 // -R: share of the scheduled requests that completed, worst schedule lag, and
 // a best guess at the cause when the rate fell short. pipeline 0: cause unknown.
-static rate_report make_rate_report(uint64_t rate, uint64_t complete, uint64_t sched_us,
+static rate_report make_rate_report(uint64_t rate, uint64_t complete, double scheduled,
                                     uint64_t lag_max, struct hdr_histogram *u_latency,
                                     uint64_t connections, uint64_t pipeline) {
     rate_report rr = { .lag_max_us = lag_max, .limited_by = "none" };
-    double scheduled = rate * (sched_us / 1e6);
     rr.achieved_pct = scheduled > 0 ? 100.0 * complete / scheduled : 0;
     if (!rate || rr.achieved_pct >= RATE_OK_PCT) return rr;
 
@@ -1629,8 +1781,8 @@ static rate_report make_rate_report(uint64_t rate, uint64_t complete, uint64_t s
 // pipeline 0: incomplete run (bailout, signal), report without a warning.
 static void print_rate_report(const rate_report *rr, uint64_t rate, struct hdr_histogram *u_latency,
                               uint64_t connections, uint64_t pipeline) {
-    printf("Rate: target %"PRIu64" req/s, achieved %.1f%%, max schedule lag %s\n",
-           rate, rr->achieved_pct, format_time_us(rr->lag_max_us));
+    printf("Rate: %s %"PRIu64" req/s, achieved %.1f%%, max schedule lag %s\n",
+           cfg.stages.count ? "stages up to" : "target", rate, rr->achieved_pct, format_time_us(rr->lag_max_us));
     if (!pipeline || !strcmp(rr->limited_by, "none")) return;
 
     if (!strcmp(rr->limited_by, "connections")) {
@@ -1831,10 +1983,11 @@ static int write_hist(const char *path, const char *url, hist_meta *m, uint64_t 
     errors *e = &m->errors;
     fprintf(f, "wperfk-hist 1\nurl %s\nrate %"PRIu64"\nthreads %"PRIu64"\nconnections %"PRIu64"\n"
                "runtime_us %"PRIu64"\nrequests %"PRIu64"\nbytes %"PRIu64"\n"
-               "errors %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\nreconnects %"PRIu64"\n",
+               "errors %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\nreconnects %"PRIu64"\n"
+               "scheduled %.0f\n",
             url, m->rate, m->threads, m->connections, m->runtime_us, m->requests, m->bytes,
             e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, m->lag_max_us,
-            m->reconnects);
+            m->reconnects, m->scheduled);
     for (int s = 0; s < 600; s++) {
         if (codes[s]) fprintf(f, "status %d %"PRIu64"\n", s, codes[s]);
     }
@@ -1940,6 +2093,7 @@ static int merge_main(int argc, char **argv) {
             else if (sscanf(line, "bytes %"SCNu64, &m.bytes) == 1) ;
             else if (sscanf(line, "schedule_lag_max_us %"SCNu64, &m.lag_max_us) == 1) ;
             else if (sscanf(line, "reconnects %"SCNu64, &m.reconnects) == 1) ;
+            else if (sscanf(line, "scheduled %lf", &m.scheduled) == 1) ;
             else if (sscanf(line, "errors %u %u %u %u %u %u", &e->connect, &e->read, &e->write,
                             &e->timeout, &e->status, &e->mismatch) == 6) ;
             else if (sscanf(line, "status %d %"SCNu64, &code, &count) == 2 && code > 0 && code < 600)
@@ -1964,6 +2118,7 @@ static int merge_main(int argc, char **argv) {
         total.runtime_us   = MAX(total.runtime_us, m.runtime_us); // runs are concurrent
         total.lag_max_us   = MAX(total.lag_max_us, m.lag_max_us);
         total.reconnects  += m.reconnects;
+        total.scheduled   += m.scheduled;
         total.errors.connect  += e->connect;
         total.errors.read     += e->read;
         total.errors.write    += e->write;
@@ -1974,7 +2129,8 @@ static int merge_main(int argc, char **argv) {
 
     // Every node's rate counts only when every node ran with -R.
     double runtime_s = total.runtime_us / 1e6;
-    rate_report rr = make_rate_report(total.rate, total.requests, total.runtime_us, total.lag_max_us,
+    double scheduled = total.scheduled > 0 ? total.scheduled : total.rate * (total.runtime_us / 1e6);
+    rate_report rr = make_rate_report(total.rate, total.requests, scheduled, total.lag_max_us,
                                       u_latency, total.connections, 0);
     if (threshold_needs_rate() && !total.rate) {
         fprintf(stderr, "--threshold on achieved or lag needs results recorded with -R\n");

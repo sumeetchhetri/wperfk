@@ -179,6 +179,7 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 | `--unix-socket <P>` | Connect to a Unix socket; the URL still sets Host, path and scheme (like curl) |
 | `--prometheus <[H:]P>` | Serve live metrics at `/metrics` (default host 127.0.0.1) |
 | `--threshold <E>` | Pass/fail criterion, repeatable or comma-separated. Any failure gives exit code 4 (see below) |
+| `--stages <S>` | Load shape in one continuous run (see below). Replaces `-R` and `-d`; not with `--warmup` |
 
 CLI `-m/--body/-H` set defaults. A `-s` script can still override them.
 
@@ -200,6 +201,10 @@ wperfk merge --threshold 'p99.9<1s' node*.hist   # the same check on a distribut
 ```
 
 A metric with no data (for example latency when nothing completed) fails its threshold.
+
+**Stages.** `--stages 30s:1000,2m:1000,0s:5000,1m:5000,30s:0` runs one stage after another; each ramps linearly from the previous target (0 before the first) to its own over its duration, and a `0s` stage is an instant step. Targets are req/s (open loop, CO-corrected); with a `c` suffix (`1m:200c`) they are connections (closed loop: connections open and close along the ramp, a closing one finishing its request in flight). In rate stages every request has an exact place on the curve: connection j's k-th request is the run's (k·C + j)-th, due where the integral of the rate reaches it, so the stage request counts match the curve and the connections stay evenly spread. The report adds a table, and `--json` a `stages` array, with each stage's requests, achieved % (rate stages) and corrected latency; a response belongs to the stage in which it completed. `achieved` and `rate_limited_by` use the requests the curve scheduled. Per-stage stats are not carried through `--hist-out` / `merge` (the totals are).
+
+**Calibration.** As in wrk2, a plain `-R` run resets its latency histograms 10 s in, so runs longer than that report from second 10 on. `--stages` runs never do. To exclude a start-up period explicitly, use `--warmup`.
 
 **Target rate.** In `-R` mode the report adds a `Rate:` line: the share of scheduled requests that completed, and the worst schedule lag. Below 95% it adds a warning with the likely cause. If the measured response time means the connections can't carry the rate (one request, or one `-p` batch, in flight per connection), it says so and suggests a `-c` value. Otherwise the server, or this machine's CPU, couldn't keep up. Either way the latency includes the time requests waited behind the schedule.
 
@@ -241,10 +246,11 @@ wperfk merge --json node*.hist > combined.json
  "latency_uncorrected":{…},
  "reconnects":0,"connections_opened":4,"tls_handshakes":0,
  "connect":{"min":…,"max":…,"mean":…,…},"tls":{…},
+ "stages":null,
  "thresholds":{"passed":true,"results":[{"expr":"p99<250ms","pass":true,"actual":6360.00,"limit":250000.00}]}}
 ```
 
-`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. `connect` is the TCP connect time and `tls` the TLS handshake after it, one value per connection opened; `reconnects` counts new connections that were not caused by an error: the server closed the connection (`Connection: close`, or its idle timeout while nothing was in flight), or `--no-keepalive`. The text report prints `Reconnects:` when there were any, and `Connect:` / `TLS:` lines with `--latency` or `--no-keepalive`. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
+`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. `stages` is `null` without `--stages`, else one object per stage: `duration_s`, `from`, `to`, `unit` (`req/s` or `connections`), `requests`, `achieved_pct` (`null` for connection stages and 0 s steps) and `latency` (as above). `connect` is the TCP connect time and `tls` the TLS handshake after it, one value per connection opened; `reconnects` counts new connections that were not caused by an error: the server closed the connection (`Connection: close`, or its idle timeout while nothing was in flight), or `--no-keepalive`. The text report prints `Reconnects:` when there were any, and `Connect:` / `TLS:` lines with `--latency` or `--no-keepalive`. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
 
 ## Release assets
 
@@ -315,7 +321,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P15 | `bench/` harness and CI gate against wrk and wrk2 (`bench/bench.py`); closed-loop connections open directly, removing a server-idle gap from 1000 connections | ✅ done |
 | P16 | Microsecond send scheduling in `-R` mode (`epoll_pwait2`, kqueue, a 1 ms fallback), and corrected latency that counts only server-caused delay. At 10k req/s, corrected p50 went from 1.03 ms (wrk2 too) to 58 µs | ✅ done |
 | P17 | HTTP/1.1 pipelining for every request source: `-p` with Lua `request()` (it was dropped) and `--targets` (it worked, but warned that it didn't) | ✅ done |
-| P18 | Load shapes: `--stages` for rate and connections | planned |
+| P18 | `--stages`: rate and connection ramps in one run, exact per-stage schedules and stats; every thread stops exactly at the end of the run (a slow `-R` could overrun `-d` by up to 2 s) | ✅ done |
 | P19 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |
 | P20 | Per-target statistics | planned |
 | P21 | Targets on more than one origin | planned |

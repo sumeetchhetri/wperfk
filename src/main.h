@@ -28,6 +28,7 @@
 #include <sys/prctl.h>
 #endif
 #include "thresholds.h"
+#include "stages.h"
 
 struct config;
 
@@ -57,6 +58,7 @@ static int read_file(const char *, char **, size_t *);
 
 typedef struct {
     uint64_t runtime_us, requests, bytes, rate, threads, connections, lag_max_us, reconnects;
+    double   scheduled;   // -R: requests the schedule called for (0: unknown, older files)
     errors errors;
 } hist_meta;
 
@@ -98,8 +100,9 @@ static void print_json(FILE *, char *, uint64_t, uint64_t, uint64_t, errors *,
                        const rate_report *, const conn_report *);
 static void print_conn_report(const conn_report *, bool);
 static bool have_source_for(int);
-static rate_report make_rate_report(uint64_t, uint64_t, uint64_t, uint64_t,
+static rate_report make_rate_report(uint64_t, uint64_t, double, uint64_t,
                                     struct hdr_histogram *, uint64_t, uint64_t);
+static void print_stages(FILE *, bool, uint64_t);
 static void print_rate_report(const rate_report *, uint64_t, struct hdr_histogram *,
                               uint64_t, uint64_t);
 

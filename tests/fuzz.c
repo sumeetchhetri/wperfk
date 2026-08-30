@@ -1,7 +1,7 @@
 // libFuzzer targets for the parsers that read user input: `make fuzz`, then
 // tests/fuzz.sh. One target per build, chosen with -DFUZZ_TARGET=FUZZ_<name>:
 //   threshold  --threshold expressions
-//   args       -R rates, -d/-c units, --expect-status, --resolve
+//   args       -R rates, -d/-c units, --expect-status, --resolve, --stages
 //   hist       --hist-out files read by `wperfk merge`
 //   targets    --targets files: vegeta format and HAR (the Lua parsers)
 
@@ -15,6 +15,7 @@
 #undef main
 #include "../src/thresholds.c"
 #include "../src/units.c"
+#include "../src/stages.c"
 
 static char *cstr(const uint8_t *data, size_t size) {
     char *s = malloc(size + 1);
@@ -57,9 +58,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     free(s);
 
 #elif FUZZ_TARGET == FUZZ_args
-    // The input is split on the first byte value into: rate, time, metric, status, resolve.
-    char *s = cstr(data, size), *part[5] = { 0 }, *p = s;
-    for (int i = 0; i < 5; i++) {
+    // The input is split on newlines into: rate, time, metric, status, resolve, stages.
+    char *s = cstr(data, size), *part[6] = { 0 }, *p = s;
+    for (int i = 0; i < 6; i++) {
         part[i] = p;
         char *nl = p ? strchr(p, '\n') : NULL;
         if (nl) *nl++ = '\0';
@@ -74,6 +75,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (part[2]) scan_metric(part[2], &n);
     if (part[3]) parse_expect_status(part[3], allowed);
     if (part[4]) apply_resolve(part[4], "api.test", "8080", "http", &h, &svc);
+    stage_plan plan;
+    if (part[5] && !stages_parse(&plan, part[5])) {   // and the schedule maths on what parsed
+        double total = stages_scheduled(&plan, plan.total_us);
+        for (double n = 0; n < total && n < 64; n += total / 8 + 0.5) {
+            uint64_t t = stages_time_of(&plan, n);
+            if (t != STAGES_NEVER) (void) stages_value_at(&plan, t);
+        }
+    }
     free(s);
 
 #elif FUZZ_TARGET == FUZZ_hist

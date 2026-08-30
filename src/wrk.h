@@ -15,6 +15,7 @@
 #include <openssl/err.h>
 #include <lua.h>
 
+#include "stages.h"
 #include "stats.h"
 #include "ae.h"
 #include "llhttp.h"
@@ -56,6 +57,8 @@
 #define OPT_THRESHOLD  275
 #define OPT_NO_KEEPALIVE 276
 #define OPT_SOURCE_IP  277
+#define OPT_STAGES     278
+#define STAGE_TICK_MS  20     // --stages with connections: ramp step
 #define MAX_SOURCE_IPS 64
 #define LIMITS_INTERVAL_MS 100
 #define HIST_MAX_TOTAL (INT64_C(1) << 48)   // merge: largest accepted request count
@@ -80,6 +83,9 @@ typedef struct {
     struct hdr_histogram *connect_histogram;   // TCP connect (us)
     struct hdr_histogram *tls_histogram;       // TLS handshake after connect (us)
     uint64_t reconnects;  // new connections without an error: server close, idle close, --no-keepalive
+    uint64_t index;       // 0..threads-1
+    struct hdr_histogram *stage_histogram[MAX_STAGES];   // --stages: latency per stage
+    uint64_t stage_requests[MAX_STAGES];
     uint64_t source_next;
     tinymt64_t rand;
     lua_State *L;
@@ -102,6 +108,8 @@ typedef struct connection {
     llhttp_t parser;
     bool in_response;    // a response has started and not completed
     bool connected;      // TCP (and TLS) established; requests may be written
+    bool active;         // false: a --stages connection ramp has this one closed
+    uint64_t run_index;  // 0..connections-1, interleaved across threads
     bool tcp_done;       // this connect attempt has completed TCP
     uint64_t tcp_at;     // when it did
     enum {

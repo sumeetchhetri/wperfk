@@ -89,7 +89,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 |---|---|---|---|
 | P16 ✅ | Microsecond send scheduling in `-R` mode | Trustworthy sub-millisecond latency SLOs (before P16, about 0.8 ms of corrected p50 was wperfk's own timer granularity, as in wrk2) | No interface change. Corrected latency counts only server-caused delay; client lateness is in `schedule_lag_max_us` and `rate_achieved_pct` |
 | P17 ✅ | Pipelining for `--targets` and Lua `request()` | Pipelined replays of flows (Flow → load) | `-p N` works with any request source; the "-p ignored" warning goes away |
-| P18 | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,10s:5000,30s:0` = duration:target rate, linear ramp to each target (rate mode); the same with connections in closed mode. `--json` gains `stages[]` with per-stage stats |
+| P18 ✅ | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,0s:8000,1m:8000,30s:0`: each stage ramps linearly from the previous target (0 first) over its duration; `0s` = step; `c` suffix = connections (closed loop). Replaces `-R`/`-d`, no `--warmup`. `--json` `stages[]`: `duration_s, from, to, unit, requests, achieved_pct, latency{…}` |
 | P19 | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr): one JSON line per interval (default 1 s) with counts, errors and an encoded HdrHistogram. Lines from N nodes merge exactly |
 | P20 | Per-target stats | Per-endpoint SLOs (Δ169 "per endpoint") and reports | `--json` gains `targets[{method, url, requests, errors, latency{…}}]` when `--targets` is used |
 | P21 | Several origins per targets file | Flows that touch API, auth and CDN hosts | One connection pool per origin |
@@ -106,8 +106,9 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 - **Done when:** a wperfk result map has every `PerfSummary` key, plus `rate_limited_by`, `reconnects` and `latency_uncorrected`; and a threshold failure (exit 4) is reported as a failed check, not an engine crash.
 
 ### 4.2 Stage plans (Δ168)
-- **Until P18:** run one wperfk per stage. Each run restarts its schedule and connections, so report each stage separately, and don't merge their latencies as one continuous run.
-- **After P18:** translate the stage plan to a single `--stages` argument and read the per-stage stats.
+- **With wperfk from P18:** translate the stage plan to one `--stages` argument (GATF's ramp/constant/spike/step map to ramp stages, equal-target stages, and `0s` steps) and read `stages[]`. A spike is `0s:PEAK,30s:PEAK,0s:BASE`.
+- **Older wperfk** (or other engines): one run per stage. Each run restarts its schedule and connections, so report each stage separately, and don't merge their latencies as one continuous run.
+- Plain `-R` runs longer than 10 s drop their first 10 s of latency (wrk2's calibration); `--stages` runs don't. Prefer `--stages` (one constant stage) for long constant-rate tests too.
 - **Done when:** ramp → constant → spike runs within 10% of the target rate (Δ168's own acceptance), with `rate_achieved_pct` ≥ 95 in each constant stage.
 
 ### 4.3 SLO thresholds (Δ169)
