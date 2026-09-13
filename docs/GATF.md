@@ -90,7 +90,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 | P16 ✅ | Microsecond send scheduling in `-R` mode | Trustworthy sub-millisecond latency SLOs (before P16, about 0.8 ms of corrected p50 was wperfk's own timer granularity, as in wrk2) | No interface change. Corrected latency counts only server-caused delay; client lateness is in `schedule_lag_max_us` and `rate_achieved_pct` |
 | P17 ✅ | Pipelining for `--targets` and Lua `request()` | Pipelined replays of flows (Flow → load) | `-p N` works with any request source; the "-p ignored" warning goes away |
 | P18 ✅ | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,0s:8000,1m:8000,30s:0`: each stage ramps linearly from the previous target (0 first) over its duration; `0s` = step; `c` suffix = connections (closed loop). Replaces `-R`/`-d`, no `--warmup`. `--json` `stages[]`: `duration_s, from, to, unit, requests, achieved_pct, latency{…}` |
-| P19 | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr): one JSON line per interval (default 1 s) with counts, errors and an encoded HdrHistogram. Lines from N nodes merge exactly |
+| P19 ✅ | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr), `--interval T` (default 1s, ≥ 100ms): one JSON line per interval, written as it ends: `interval` (index from the run origin, after `--warmup`), `start_us`, `end_us`, `nodes`, `stage` (or `null`), `requests`, `bytes`, `errors{…}`, `status_codes{…}`, `latency{min…p99_999, hist{lowest, highest, sigfigs, count, counts[[index, count]…]}}`, and in rate mode `latency_uncorrected` in the same shape. `wperfk merge --intervals a.jsonl b.jsonl` adds lines with the same index (same format, `nodes` = lines merged) |
 | P20 | Per-target stats | Per-endpoint SLOs (Δ169 "per endpoint") and reports | `--json` gains `targets[{method, url, requests, errors, latency{…}}]` when `--targets` is used |
 | P21 | Several origins per targets file | Flows that touch API, auth and CDN hosts | One connection pool per origin |
 | P22 | HTTP/2 (h2, h2c) | APIs behind ALB, Envoy or a CDN; gRPC load (see 4.8) | `--http2` / `--h2c`; `-p` becomes max concurrent streams |
@@ -119,8 +119,10 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 
 ### 4.4 Live metrics export and live view (Δ170, Δ171)
 - **Until P19:** scrape `--prometheus` (§2.6) every second and convert it to OTLP, remote-write or Influx. The summary quantiles there are approximate.
-- **After P19:** read the interval JSON lines, which are exact and mergeable across workers, and feed both the exporters and the React view from them.
-- **Done when:** the exported totals equal the final `--json` totals (Δ170's acceptance).
+- **After P19:** run each worker with `--interval-out worker-i.jsonl` (or `-` and read stderr) and tail the lines; each line arrives within ~50 ms of its interval's end. Merge the workers' lines per `interval` index: add `requests`, `bytes`, `errors`, `status_codes` and the `hist.counts` pairs (same index → add counts), then read percentiles from the summed buckets; or run `wperfk merge --intervals` on the collected files. Never average the per-line percentiles. Export rates as `requests / (end_us - start_us)`; the timestamps are relative to the run origin, so stamp them with the worker's start time (or the line's arrival).
+- Every line is written, empty ones too, so a missing index means a worker fell behind or died. The last line is partial (`end_us` is the run's end).
+- Sums are exact: the lines' counts add up to the run's `--json` totals and their histograms to its latency histogram. Exception: a plain `-R` run longer than 10 s drops its first 10 s from the final histogram (wrk2 calibration) but not from the lines; use `--stages` for long constant-rate runs.
+- **Done when:** the exported totals equal the final `--json` totals (Δ170's acceptance). wperfk's smoke test checks this for counts, errors, status codes and both histograms.
 
 ### 4.5 Distributed and elastic workers (G13, Δ172)
 - Each worker (host, Docker or Kubernetes Job) runs the same wperfk command, with `-R total/N` in rate mode, plus `--json --hist-out worker-i.hist`.

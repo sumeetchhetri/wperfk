@@ -1,14 +1,16 @@
 // libFuzzer targets for the parsers that read user input: `make fuzz`, then
 // tests/fuzz.sh. One target per build, chosen with -DFUZZ_TARGET=FUZZ_<name>:
 //   threshold  --threshold expressions
-//   args       -R rates, -d/-c units, --expect-status, --resolve, --stages
+//   args       -R rates, -d/-c units, --expect-status, --resolve, --stages, --interval
 //   hist       --hist-out files read by `wperfk merge`
 //   targets    --targets files: vegeta format and HAR (the Lua parsers)
+//   intervals  --interval-out files read by `wperfk merge --intervals`
 
 #define FUZZ_threshold 1
 #define FUZZ_args      2
 #define FUZZ_hist      3
 #define FUZZ_targets   4
+#define FUZZ_intervals 5
 
 #define main wperfk_main
 #include "../src/wrk.c"
@@ -16,6 +18,7 @@
 #include "../src/thresholds.c"
 #include "../src/units.c"
 #include "../src/stages.c"
+#include "../src/intervals.c"
 
 static char *cstr(const uint8_t *data, size_t size) {
     char *s = malloc(size + 1);
@@ -24,7 +27,7 @@ static char *cstr(const uint8_t *data, size_t size) {
     return s;
 }
 
-#if FUZZ_TARGET == FUZZ_hist || FUZZ_TARGET == FUZZ_targets
+#if FUZZ_TARGET == FUZZ_hist || FUZZ_TARGET == FUZZ_targets || FUZZ_TARGET == FUZZ_intervals
 static char path[64];
 
 int LLVMFuzzerInitialize(int *argc, char ***argv) {
@@ -58,9 +61,9 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     free(s);
 
 #elif FUZZ_TARGET == FUZZ_args
-    // The input is split on newlines into: rate, time, metric, status, resolve, stages.
-    char *s = cstr(data, size), *part[6] = { 0 }, *p = s;
-    for (int i = 0; i < 6; i++) {
+    // The input is split on newlines into: rate, time, metric, status, resolve, stages, interval.
+    char *s = cstr(data, size), *part[7] = { 0 }, *p = s;
+    for (int i = 0; i < 7; i++) {
         part[i] = p;
         char *nl = p ? strchr(p, '\n') : NULL;
         if (nl) *nl++ = '\0';
@@ -83,6 +86,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
             if (t != STAGES_NEVER) (void) stages_value_at(&plan, t);
         }
     }
+    if (part[6]) iv_scan_interval(part[6], &n);
     free(s);
 
 #elif FUZZ_TARGET == FUZZ_hist
@@ -100,8 +104,12 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     lua_pushstring(L, path);
     (void) lua_pcall(L, 1, 1, 0);   // Lua errors are expected; crashes and hangs are not
     lua_close(L);
+#elif FUZZ_TARGET == FUZZ_intervals
+    write_input(data, size);   // as two nodes' files: the merge reads them in step
+    char *argv[] = { "merge", "--intervals", path, path, NULL };
+    merge_main(4, argv);
 #else
-#error "set -DFUZZ_TARGET=FUZZ_<threshold|args|hist|targets>"
+#error "set -DFUZZ_TARGET=FUZZ_<threshold|args|hist|targets|intervals>"
 #endif
     return 0;
 }

@@ -313,6 +313,181 @@ static void test_merge_repeat(const char *dir) {
     CHECK(merge_main(2, argv) == 1);
 }
 
+// P19: interval lines are written and read back exactly, bad lines are rejected,
+// and `merge --intervals` adds lines with the same index across files.
+static void iv_sample(iv_record *r, int64_t index, int64_t base, int n, bool u) {
+    memset(r, 0, sizeof(*r));
+    r->index = index; r->start_us = index * 1000000; r->end_us = r->start_us + 1000000;
+    r->nodes = 1; r->stage = (int) index; r->has_u = u;
+    r->requests = n; r->bytes = 100 * n; r->errors.read = 1; r->errors.status = 2;
+    r->status[200] = n - 2; r->status[503] = 2;
+    hdr_init(1, MAX_LATENCY, 3, &r->latency);
+    for (int i = 0; i < n; i++) hdr_record_value(r->latency, base + i * 37);
+    hdr_record_value(r->latency, MAX_LATENCY);
+    if (u) {
+        hdr_init(1, MAX_LATENCY, 3, &r->u_latency);
+        hdr_record_value(r->u_latency, base);
+    }
+}
+
+static int write_lines(const char *path, iv_record *rs, int n, const char *eol) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    for (int i = 0; i < n; i++) {
+        write_interval(f, &rs[i]);
+        fseek(f, -1, SEEK_CUR);   // replace its \n
+        fputs(eol, f);
+    }
+    return fclose(f);
+}
+
+static bool same_hist(struct hdr_histogram *a, struct hdr_histogram *b) {
+    if (!a || !b) return (!a || !a->total_count) && (!b || !b->total_count);
+    return a->total_count == b->total_count && !memcmp(a->counts, b->counts, a->counts_len * sizeof(int64_t));
+}
+
+static void test_intervals(const char *dir) {
+    uint64_t us = 0;
+    CHECK(!iv_scan_interval("1s", &us) && us == 1000000);
+    CHECK(!iv_scan_interval("500ms", &us) && us == 500000);
+    CHECK(!iv_scan_interval("5", &us) && us == 5000000);
+    CHECK(!iv_scan_interval("1.5s", &us) && us == 1500000);
+    CHECK(!iv_scan_interval("2m", &us) && us == 120000000);
+    CHECK(!iv_scan_interval("100ms", &us) && us == 100000);
+    const char *bad_iv[] = { "99ms", "0", "-1s", "", "s", "1h", "2x", "nan", "inf", "61m", NULL };
+    for (const char **b = bad_iv; *b; b++) CHECK(iv_scan_interval(*b, &us));
+
+    // round trip, with and without uncorrected latency
+    struct hdr_histogram *shape;
+    hdr_init(1, MAX_LATENCY, 3, &shape);
+    char path[512], path2[512], out[512];
+    snprintf(path, sizeof(path), "%s/a.jsonl", dir);
+    snprintf(path2, sizeof(path2), "%s/b.jsonl", dir);
+    snprintf(out, sizeof(out), "%s/m.jsonl", dir);
+    iv_record a[3], b[3], back = { 0 };
+    iv_sample(&a[0], 0, 100, 50, true);
+    iv_sample(&a[1], 1, 5000, 7, false);
+    iv_sample(&a[2], 2, 1, 3, true);
+    a[2].stage = -1;
+    hdr_reset(a[2].latency);     // an interval without samples
+    for (int i = 0; i < 3; i++) {
+        char buf[1 << 16];
+        FILE *m = fopen(path, "w");
+        write_interval(m, &a[i]);
+        fclose(m);
+        m = fopen(path, "r");
+        size_t n = fread(buf, 1, sizeof(buf) - 1, m);
+        fclose(m);
+        buf[n] = '\0';
+        const char *err = NULL;
+        CHECK(!iv_parse_line(buf, &back, shape, &err));
+        if (err) printf("parse: %s\n", err);
+        CHECK(back.index == a[i].index && back.start_us == a[i].start_us && back.end_us == a[i].end_us);
+        CHECK(back.requests == a[i].requests && back.bytes == a[i].bytes && back.nodes == 1);
+        CHECK(back.stage == a[i].stage && back.has_u == a[i].has_u);
+        CHECK(back.errors.read == 1 && back.errors.status == 2 && back.errors.connect == 0);
+        CHECK(!memcmp(back.status, a[i].status, sizeof(back.status)));
+        CHECK(same_hist(back.latency, a[i].latency) && same_hist(back.u_latency, a[i].u_latency));
+    }
+
+    // keys in any order, unknown keys and whitespace are fine; "nodes" defaults to 1
+    const char *good = " {\"x\":[1,{\"y\":null}],\"latency\":{\"hist\":{\"counts\":[[3,2],[10,1]],"
+                       "\"sigfigs\":3,\"highest\":86400000000,\"lowest\":1},\"p50\":1.5e2},"
+                       "\"interval\":7,\"status_codes\":{},\"new\":\"\\u00e9\\\"\"}\r\n";
+    const char *err = NULL;
+    CHECK(!iv_parse_line(good, &back, shape, &err) && back.index == 7 && back.nodes == 1 &&
+          back.latency && back.latency->total_count == 3 && back.latency->counts[3] == 2 && back.stage == -1);
+
+    const char *bad[] = {
+        "", "[]", "{}", "{\"interval\":-1}", "{\"interval\":1.5}", "{\"interval\":1} x", "{\"interval\":1",
+        "{\"interval\":99999999999999999999}", "{\"interval\":1,}", "{\"interval\":1,\"requests\":\"5\"}",
+        "{\"interval\":1,\"errors\":{\"read\":4294967296}}",
+        "{\"interval\":1,\"status_codes\":{\"600\":1}}", "{\"interval\":1,\"status_codes\":{\"2x\":1}}",
+        "{\"interval\":1,\"latency\":{\"hist\":{\"lowest\":1,\"highest\":1000,\"sigfigs\":3,\"counts\":[]}}}",
+        "{\"interval\":1,\"latency\":{\"hist\":{\"counts\":[[1,1]]}}}",    // no parameters
+        "{\"interval\":1,\"latency\":{\"hist\":{\"lowest\":1,\"highest\":86400000000,\"sigfigs\":3,\"counts\":[[999999,1]]}}}",
+        "{\"interval\":1,\"latency\":{\"hist\":{\"lowest\":1,\"highest\":86400000000,\"sigfigs\":3,\"counts\":[[1,-1]]}}}",
+        "{\"interval\":1,\"latency\":{\"hist\":{\"lowest\":1,\"highest\":86400000000,\"sigfigs\":3,\"counts\":[[1,281474976710656],[2,1]]}}}",
+        "{\"interval\":1,\"latency\":{\"hist\":{\"lowest\":1,\"highest\":86400000000,\"sigfigs\":3,\"counts\":[[1]]}}}",
+        "{\"interval\":1,\"x\":\"a\tb\"}", "{\"interval\":1,\"x\":\"\\q\"}", "{\"interval\":1,\"x\":\"\\u12\"}",
+        "{\"interval\":1,\"x\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+        "{\"interval\":1,\"x\":tru}", "{\"interval\":1,\"x\":01}", "{\"interval\":1,\"x\":1.}", "{\"interval\":1,\"x\":-}",
+        NULL };
+    for (const char **l = bad; *l; l++) {
+        err = NULL;
+        int rc = iv_parse_line(*l, &back, shape, &err);
+        if (!rc) printf("accepted bad interval line: %s\n", *l);
+        CHECK(rc && err);
+    }
+
+    // merge: a has 0,1,2; b has 0,1,3 (CRLF, a blank line). Same-index lines add up.
+    iv_sample(&b[0], 0, 200, 30, true);
+    iv_sample(&b[1], 1, 7000, 3, false);
+    iv_sample(&b[2], 3, 9, 4, true);
+    CHECK(!write_lines(path, a, 3, "\n") && !write_lines(path2, b, 3, "\r\n\r\n"));
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO), fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    dup2(fd, STDOUT_FILENO);
+    char *argv[] = { "merge", "--intervals", path, path2, NULL };
+    int rc = merge_main(4, argv);
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+    close(fd);
+    CHECK(rc == 0);
+    FILE *m = fopen(out, "r");
+    char *buf = NULL;
+    size_t cap = 0;
+    int64_t want_index[] = { 0, 1, 2, 3 };
+    int lines = 0;
+    for (char *l; m && (l = read_line(m, &buf, &cap)); lines++) {
+        CHECK(lines < 4 && !iv_parse_line(l, &back, shape, &err));
+        if (lines >= 4) break;
+        CHECK(back.index == want_index[lines]);
+        iv_record want = { 0 };
+        iv_record_clear(&want);
+        iv_record *src[2] = { NULL, NULL };
+        if (lines < 2)  { src[0] = &a[lines]; src[1] = &b[lines]; }
+        if (lines == 2) src[0] = &a[2];
+        if (lines == 3) src[0] = &b[2];
+        uint64_t req = 0, nodes = 0;
+        for (int i = 0; i < 2; i++) {
+            if (!src[i]) continue;
+            req += src[i]->requests;
+            nodes++;
+            iv_record copy = *src[i];   // add consumes histograms: add copies of them
+            copy.latency = copy.u_latency = NULL;
+            hdr_init(1, MAX_LATENCY, 3, &copy.latency);
+            hdr_add(copy.latency, src[i]->latency);
+            if (src[i]->u_latency) {
+                hdr_init(1, MAX_LATENCY, 3, &copy.u_latency);
+                hdr_add(copy.u_latency, src[i]->u_latency);
+            }
+            CHECK(!iv_record_add(&want, &copy));
+            iv_record_free(&copy);
+        }
+        CHECK(back.requests == req && back.nodes == nodes && back.bytes == 100 * req);
+        CHECK(back.errors.read == nodes && back.status[503] == 2 * nodes && back.status[200] == req - 2 * nodes);
+        CHECK(same_hist(back.latency, want.latency) && same_hist(back.u_latency, want.u_latency));
+        CHECK(back.has_u == (lines != 1) && back.stage == (lines == 2 ? -1 : (int) want_index[lines]));
+        iv_record_free(&want);
+    }
+    CHECK(lines == 4);
+    if (m) fclose(m);
+
+    // rejected: lines out of order, a bad line, --json with --intervals, a missing file
+    write_lines(path, (iv_record[]) { a[1], a[0] }, 2, "\n");
+    CHECK(merge_main(3, (char *[]) { "merge", "--intervals", path, NULL }) == 1);
+    write_file(path, "{\"interval\":0}\nnot json\n");
+    CHECK(merge_main(3, (char *[]) { "merge", "--intervals", path, NULL }) == 1);
+    CHECK(merge_main(4, (char *[]) { "merge", "--intervals", "--json", path2, NULL }) == 1);
+    CHECK(merge_main(3, (char *[]) { "merge", "--intervals", "/nonexistent/x.jsonl", NULL }) == 1);
+    for (int i = 0; i < 3; i++) { iv_record_free(&a[i]); iv_record_free(&b[i]); }
+    iv_record_free(&back);
+    zfree(buf);   // read_line grows it with zrealloc
+    free(shape);
+}
+
 // P16: a 300 us timer must fire close to its deadline. Median lateness over
 // 200 shots: precise backends (epoll_pwait2, kqueue) well under 0.2 ms;
 // millisecond-only ones (wepoll, old kernels) within aeTimeoutMs' 1 ms rounding.
@@ -397,6 +572,7 @@ int main(int argc, char **argv) {
     test_stages();
     test_hist_files(dir);
     test_merge_repeat(dir);
+    test_intervals(dir);
 #ifdef _WIN32
     wpk_net_init();   // timeBeginPeriod(1), as wperfk's main does
 #endif

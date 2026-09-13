@@ -88,6 +88,7 @@ This is our reading of the licences, not legal advice. If any upstream author se
 |---|---|---|
 | Thresholds that fail the CI job | `--threshold 'p99<250ms'` (repeatable), exit code 4; also on `wperfk merge` | P12 |
 | `dropped_iterations`: say when the target rate wasn't reached | `Rate:` line with achieved %, max schedule lag, and the likely cause | P12 |
+| Time-series results output | `--interval-out FILE`: one JSON line per interval, with exact histograms that merge across nodes | P19 |
 
 ### Deliberately not adopted
 
@@ -171,6 +172,8 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 | `--expect-status <L>` | Allowed status codes, e.g. `200,204` or `2xx,304`. Others count as mismatches |
 | `--expect-body <S>` | Response body must contain S. Others count as mismatches |
 | `--hist-out <F>` | Save the latency histograms and totals, for `wperfk merge` |
+| `--interval-out <F>` | Write one JSON line per interval to F (`-` for stderr) while the run goes on (see below) |
+| `--interval <T>` | Interval for `--interval-out`: `500ms`, `1s` (default), `5s`, `1m`; at least 100 ms |
 | `--verify` | Verify the server certificate and host name (off by default, as in wrk) |
 | `--cacert <F>` | CA bundle for `--verify`; implies `--verify` |
 | `--cert <F>`, `--key <F>` | Client certificate and key (PEM) for mutual TLS |
@@ -228,7 +231,20 @@ A HAR file (browser devtools, "Save all as HAR") works as a targets file directl
 ```sh
 wperfk merge node1.hist node2.hist node3.hist          # text report
 wperfk merge --json node*.hist > combined.json
+wperfk merge --intervals node*.jsonl > combined.jsonl  # --interval-out lines, per interval
 ```
+
+**Interval output:** `--interval-out run.jsonl` writes one line per interval as each one ends; the last, partial one when the run ends. Intervals start at the run origin (the end of `--warmup`), so lines from several nodes with the same `interval` cover the same period, and `wperfk merge --intervals node*.jsonl > run.jsonl` adds them up per index into lines of the same format. A response belongs to the interval in which it completed. The lines add up exactly to the run's totals and its latency histogram; one exception: a plain `-R` run longer than 10 s drops its first 10 s from the final histogram (calibration), but not from the lines.
+
+```json
+{"interval":3,"start_us":3000000,"end_us":4000000,"nodes":1,"stage":null,
+ "requests":9950,"bytes":1691500,"errors":{"total":0,"connect":0,…},"status_codes":{"200":9950},
+ "latency":{"min":…,"max":…,"mean":…,"stdev":…,"p50":…,…,"p99_999":…,
+            "hist":{"lowest":1,"highest":86400000000,"sigfigs":3,"count":9950,"counts":[[45,5],[46,11],…]}},
+ "latency_uncorrected":{…}}
+```
+
+`start_us`/`end_us` are µs since the run origin. `errors` and `status_codes` are as in `--json`, for this interval. `stage` is the `--stages` stage running at `start_us` (0-based; an interval can span a stage change), else `null`. `latency` is CO-corrected in rate mode; `latency_uncorrected` is present only in rate mode. `hist.counts` are the HdrHistogram bucket counts as sparse `[index, count]` pairs, with the parameters of the `wperfk-hist 1` file format: add counts with the same index to merge, then read percentiles from the sum (HdrHistogram C and Java use the same index layout for these parameters). `nodes` is the number of lines merged into this one. Keys may appear in any order and unknown keys are ignored, so readers should ignore keys they don't know too.
 
 **TLS notes:** `--verify` without `--cacert` uses the system CA bundle on Linux, macOS and FreeBSD, and the Windows certificate store on Windows. With TLS 1.3, a server that rejects the client certificate does so after the handshake, so it shows up as read errors rather than connect errors.
 
@@ -322,7 +338,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P16 | Microsecond send scheduling in `-R` mode (`epoll_pwait2`, kqueue, a 1 ms fallback), and corrected latency that counts only server-caused delay. At 10k req/s, corrected p50 went from 1.03 ms (wrk2 too) to 58 µs | ✅ done |
 | P17 | HTTP/1.1 pipelining for every request source: `-p` with Lua `request()` (it was dropped) and `--targets` (it worked, but warned that it didn't) | ✅ done |
 | P18 | `--stages`: rate and connection ramps in one run, exact per-stage schedules and stats; every thread stops exactly at the end of the run (a slow `-R` could overrun `-d` by up to 2 s) | ✅ done |
-| P19 | Per-interval machine-readable output (JSON lines, mergeable histograms) | planned |
+| P19 | `--interval-out`: one JSON line per interval (counts, errors, status codes, stage, exact sparse histograms), aligned to the run origin; `merge --intervals` merges nodes by index | ✅ done |
 | P20 | Per-target statistics | planned |
 | P21 | Targets on more than one origin | planned |
 | P22 | HTTP/2 (h2 and h2c) via nghttp2 | planned |

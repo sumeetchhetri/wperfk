@@ -21,6 +21,7 @@
 #include "llhttp.h"
 #include "url.h"
 #include "hdr_histogram.h"
+#include "intervals.h"
 
 #ifndef VERSION
 #define VERSION  "0.1.0-dev"
@@ -58,10 +59,11 @@
 #define OPT_NO_KEEPALIVE 276
 #define OPT_SOURCE_IP  277
 #define OPT_STAGES     278
+#define OPT_INTERVAL_OUT 279
+#define OPT_INTERVAL   280
 #define STAGE_TICK_MS  20     // --stages with connections: ramp step
 #define MAX_SOURCE_IPS 64
 #define LIMITS_INTERVAL_MS 100
-#define HIST_MAX_TOTAL (INT64_C(1) << 48)   // merge: largest accepted request count
 #define SEND_WINDOW_US 100     // -R: sends due this soon go out now (see usec_to_next_send)
 #define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
 
@@ -95,6 +97,12 @@ typedef struct {
     uint64_t lag_max;    // -R: worst delay of a send behind its schedule (us)
     bool warming;
     struct connection *cs;
+    // --interval-out: this interval's responses, and the counters when it began
+    struct hdr_histogram *iv_latency, *iv_u_latency;
+    int64_t  iv_index;
+    uint64_t iv_next;    // time_us() when the interval ends; UINT64_MAX: the last one
+    uint64_t iv_complete, iv_bytes, iv_status[600];
+    errors   iv_errors;
 } thread;
 
 typedef struct {

@@ -48,6 +48,8 @@ static struct config {
     char    *prometheus;
     bool     no_keepalive;
     stage_plan stages;   // --stages (stages.count 0: none)
+    char    *interval_out;
+    uint64_t interval_us;   // --interval-out: interval length (0: off)
     uint64_t stages_origin;
     int      source_count;
     struct sockaddr_storage source[MAX_SOURCE_IPS];
@@ -86,6 +88,25 @@ static uint64_t stage_req_total[MAX_STAGES];
 static int      threads_running = 0;
 static thread  *all_threads     = NULL;
 static char    *run_url         = NULL;
+
+// --interval-out: each worker hands every finished interval (counter deltas and
+// its own histograms, swapped out) to this queue; the main thread merges the
+// threads' parts by index and writes a line once every thread is past it.
+typedef struct iv_part {
+    struct iv_part *next;
+    uint64_t  thread;
+    bool      last;      // the thread's final part: it hands over nothing more
+    iv_record r;
+} iv_part;
+static struct {
+    pthread_mutex_t mutex;
+    iv_part   *head, *tail;
+    FILE      *out;
+    int64_t    line;      // next interval to write
+    int64_t   *through;   // per thread: last interval handed over (INT64_MAX: done)
+    iv_record **acc;      // intervals line, line+1, ... being collected
+    int64_t    n;
+} ivs;
 
 static void handler(int sig) {
     stopped_by = STOP_SIGNAL;
@@ -128,6 +149,10 @@ static void usage() {
            "        --json             Print JSON summary on stdout; all other   \n"
            "                           output (incl. Lua print) goes to stderr  \n"
            "        --progress    <T>  Print live progress to stderr every T    \n"
+           "        --interval-out <F> Write one JSON line per interval to F     \n"
+           "                           (- for stderr), with mergeable histograms\n"
+           "        --interval    <T>  Interval for --interval-out (default 1s,  \n"
+           "                           at least 100ms)                          \n"
            "        --targets     <F>  Request targets: vegeta HTTP format or HAR,\n"
            "                           sent round-robin; URL may be omitted     \n"
            "        --status-codes     Print responses per status code          \n"
@@ -150,6 +175,8 @@ static void usage() {
            "                                                      \n"
            "  wperfk merge [--json] [--threshold E]... <hist files...>          \n"
            "                           Combine --hist-out results               \n"
+           "  wperfk merge --intervals <interval files...>                      \n"
+           "                           Combine --interval-out files by interval \n"
            "                                                      \n"
            "  Numeric arguments may include a SI unit (1k, 1M, 1G)\n"
            "  Time arguments may include a time unit (2s, 2m, 2h)\n");
@@ -253,6 +280,17 @@ int main(int argc, char **argv) {
                     rc == -2 ? "cannot resolve address" : strerror(errno));
             exit(1);
         }
+    }
+
+    if (cfg.interval_out) {
+        ivs.out = strcmp(cfg.interval_out, "-") ? fopen(cfg.interval_out, "w") : stderr;
+        if (!ivs.out) {
+            fprintf(stderr, "unable to write %s: %s\n", cfg.interval_out, strerror(errno));
+            exit(1);
+        }
+        pthread_mutex_init(&ivs.mutex, NULL);
+        ivs.through = zmalloc(cfg.threads * sizeof(int64_t));
+        for (uint64_t i = 0; i < cfg.threads; i++) ivs.through[i] = -1;
     }
 
     warmup_end           = time_us() + (cfg.warmup * 1000000);
@@ -363,7 +401,7 @@ int main(int argc, char **argv) {
     hdr_init(1, MAX_LATENCY, 3, &connect_histogram);
     hdr_init(1, MAX_LATENCY, 3, &tls_histogram);
 
-    if (cfg.progress) {
+    if (cfg.progress || cfg.interval_us) {
         progress_loop(threads);
     }
 
@@ -373,6 +411,7 @@ int main(int argc, char **argv) {
     }
 
     uint64_t runtime_us = time_us() - start;
+    if (ivs.out) interval_drain(true, runtime_us);
 
     for (uint64_t i = 0; i < cfg.threads; i++) {
         thread *t = &threads[i];
@@ -502,6 +541,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "unable to write %s: %s\n", cfg.hist_out, strerror(errno));
             return 1;
         }
+    }
+
+    if (ivs.out && (ferror(ivs.out) | (ivs.out != stderr ? fclose(ivs.out) : 0))) {
+        fprintf(stderr, "unable to write %s: %s\n", cfg.interval_out, strerror(errno));
+        return 1;
     }
 
     if (stopped_by == STOP_BAILOUT) {
@@ -647,11 +691,23 @@ void *thread_main(void *arg) {
                           end_warmup, thread, NULL);
     }
 
+    thread->iv_next = UINT64_MAX;
+    if (cfg.interval_us) {   // the first boundary, one interval after the run origin
+        hdr_init(1, MAX_LATENCY, 3, &thread->iv_latency);
+        if (cfg.rate) hdr_init(1, MAX_LATENCY, 3, &thread->iv_u_latency);
+        uint64_t next = warmup_end + cfg.interval_us, now = time_us();
+        thread->iv_next = next < thread->stop_at ? next : UINT64_MAX;
+        if (thread->iv_next != UINT64_MAX) {
+            aeCreateTimeEventUs(loop, thread->iv_next > now ? thread->iv_next - now : 0, interval_tick, thread, NULL);
+        }
+    }
+
     thread->start = time_us();
     if (thread->stop_at > thread->start) {
         aeCreateTimeEventUs(loop, thread->stop_at - thread->start, stop_thread, thread, NULL);
     }
     aeMain(loop);
+    if (cfg.interval_us) interval_hand_off(thread, true);   // the rest: the last, partial interval
 
     aeDeleteEventLoop(loop);
     zfree(thread->cs);
@@ -795,6 +851,11 @@ static int end_warmup(aeEventLoop *loop, long long id, void *data) {
     hdr_reset(thread->u_latency_histogram);
     hdr_reset(thread->connect_histogram);
     hdr_reset(thread->tls_histogram);
+    if (thread->iv_latency)   hdr_reset(thread->iv_latency);
+    if (thread->iv_u_latency) hdr_reset(thread->iv_u_latency);
+    thread->iv_complete = thread->iv_bytes = 0;
+    memset(&thread->iv_errors, 0, sizeof(thread->iv_errors));
+    memset(thread->iv_status, 0, sizeof(thread->iv_status));
     thread->start   = time_us();
     thread->warming = false;
     return AE_NOMORE;
@@ -964,6 +1025,9 @@ static int response_complete(llhttp_t *parser) {
         last = (n == cfg.requests);
     }
 
+    // --interval-out: a response belongs to the interval in which it completed
+    if (now >= thread->iv_next && !thread->warming) interval_roll(thread, now);
+
     thread->complete++;
     thread->requests++;
     int stage_now = cfg.stages.count && !thread->warming
@@ -1048,6 +1112,8 @@ static int response_complete(llhttp_t *parser) {
 
         uint64_t actual_latency_timing = now - c->actual_latency_start;
         hdr_record_value(thread->u_latency_histogram, actual_latency_timing);
+        if (thread->iv_latency)   hdr_record_value(thread->iv_latency, expected_latency_timing);
+        if (thread->iv_u_latency) hdr_record_value(thread->iv_u_latency, actual_latency_timing);
         if (stage_now >= 0) hdr_record_value(thread->stage_histogram[stage_now], expected_latency_timing);
     }
 
@@ -1295,6 +1361,8 @@ static struct option longopts[] = {
     { "no-keepalive",   no_argument,       NULL, OPT_NO_KEEPALIVE },
     { "stages",         required_argument, NULL, OPT_STAGES },
     { "source-ip",      required_argument, NULL, OPT_SOURCE_IP },
+    { "interval-out",   required_argument, NULL, OPT_INTERVAL_OUT },
+    { "interval",       required_argument, NULL, OPT_INTERVAL },
     { NULL,             0,                 NULL,  0  }
 };
 
@@ -1452,6 +1520,15 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
             case OPT_SOURCE_IP:
                 if (parse_source_ips(cfg, optarg)) return -1;
                 break;
+            case OPT_INTERVAL_OUT:
+                cfg->interval_out = optarg;
+                break;
+            case OPT_INTERVAL:
+                if (iv_scan_interval(optarg, &cfg->interval_us)) {
+                    fprintf(stderr, "invalid --interval %s (e.g. 500ms, 1s, 5s; at least 100ms)\n", optarg);
+                    return -1;
+                }
+                break;
             case 'm':
                 cfg->method = optarg;
                 break;
@@ -1509,6 +1586,11 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
         fprintf(stderr, "--no-keepalive cannot be combined with -p\n");
         return -1;
     }
+    if (cfg->interval_us && !cfg->interval_out) {
+        fprintf(stderr, "--interval needs --interval-out\n");
+        return -1;
+    }
+    if (cfg->interval_out && !cfg->interval_us) cfg->interval_us = 1000000;
     if (cfg->source_count && cfg->unix_socket) {
         fprintf(stderr, "--source-ip does not apply to --unix-socket\n");
         return -1;
@@ -1641,14 +1723,36 @@ static void json_string(FILE *out, const char *s) {
     fputc('"', out);
 }
 
-static void json_latency(FILE *out, const char *name, struct hdr_histogram *h) {
+static void json_latency_fields(FILE *out, struct hdr_histogram *h) {
     static const double pct[]   = { 50, 75, 90, 99, 99.9, 99.99, 99.999 };
     static const char  *label[] = { "p50", "p75", "p90", "p99", "p99_9", "p99_99", "p99_999" };
-    fprintf(out, "\"%s\":{\"min\":%"PRId64",\"max\":%"PRId64",\"mean\":%.2f,\"stdev\":%.2f",
-            name, h->total_count ? hdr_min(h) : 0, hdr_max(h),
+    fprintf(out, "\"min\":%"PRId64",\"max\":%"PRId64",\"mean\":%.2f,\"stdev\":%.2f",
+            h->total_count ? hdr_min(h) : 0, hdr_max(h),
             h->total_count ? hdr_mean(h) : 0.0, h->total_count ? hdr_stddev(h) : 0.0);
     for (size_t i = 0; i < sizeof(pct) / sizeof(pct[0]); i++) {
         fprintf(out, ",\"%s\":%"PRId64, label[i], hdr_value_at_percentile(h, pct[i]));
+    }
+}
+
+static void json_latency(FILE *out, const char *name, struct hdr_histogram *h) {
+    fprintf(out, "\"%s\":{", name);
+    json_latency_fields(out, h);
+    fputc('}', out);
+}
+
+static void json_errors(FILE *out, const errors *e) {
+    uint64_t total = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
+    fprintf(out, "\"errors\":{\"total\":%"PRIu64",\"connect\":%u,\"read\":%u,\"write\":%u"
+                 ",\"timeout\":%u,\"status\":%u,\"mismatch\":%u}",
+            total, e->connect, e->read, e->write, e->timeout, e->status, e->mismatch);
+}
+
+static void json_status_codes(FILE *out, const uint64_t *status_codes) {
+    fprintf(out, "\"status_codes\":{");
+    for (int s = 0, first = 1; s < 600; s++) {
+        if (!status_codes[s]) continue;
+        fprintf(out, "%s\"%d\":%"PRIu64, first ? "" : ",", s, status_codes[s]);
+        first = 0;
     }
     fputc('}', out);
 }
@@ -1658,7 +1762,6 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
                        struct hdr_histogram *u_latency, uint64_t *status_codes,
                        const rate_report *rr, const conn_report *cr) {
     double runtime_s = runtime_us / 1000000.0;
-    uint64_t total_errors = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
 
     fprintf(out, "{\"tool\":\"wperfk\",\"version\":");
     json_string(out, VERSION);
@@ -1682,16 +1785,11 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     } else {
         fprintf(out, ",\"rate_achieved_pct\":null,\"schedule_lag_max_us\":null,\"rate_limited_by\":null");
     }
-    fprintf(out, ",\"errors\":{\"total\":%"PRIu64",\"connect\":%u,\"read\":%u,\"write\":%u"
-                 ",\"timeout\":%u,\"status\":%u,\"mismatch\":%u}",
-            total_errors, e->connect, e->read, e->write, e->timeout, e->status, e->mismatch);
-    fprintf(out, ",\"status_codes\":{");
-    for (int s = 0, first = 1; s < 600; s++) {
-        if (!status_codes[s]) continue;
-        fprintf(out, "%s\"%d\":%"PRIu64, first ? "" : ",", s, status_codes[s]);
-        first = 0;
-    }
-    fprintf(out, "},\"latency_unit\":\"us\",");
+    fputc(',', out);
+    json_errors(out, e);
+    fputc(',', out);
+    json_status_codes(out, status_codes);
+    fprintf(out, ",\"latency_unit\":\"us\",");
     json_latency(out, "latency", latency);
     fputc(',', out);
     json_latency(out, "latency_uncorrected", u_latency);
@@ -1942,6 +2040,8 @@ static void progress_loop(thread *threads) {
 
     while (__sync_add_and_fetch(&threads_running, 0) > 0) {
         sleep_ms(50);
+        if (ivs.out) interval_drain(false, 0);   // this loop also runs for --interval-out alone
+        if (!cfg.progress) continue;
         uint64_t now = time_us();
         if (now < next) continue;
         next += interval;
@@ -2027,7 +2127,7 @@ static int read_hist_counts(FILE *f, const char *path, char *line, struct hdr_hi
 
 // wperfk merge [--json] <files...>
 static int merge_main(int argc, char **argv) {
-    bool json = false;
+    bool json = false, intervals = false;
     int first = 1;
     while (first < argc && !strncmp(argv[first], "--", 2)) {
         char *a = argv[first];
@@ -2040,14 +2140,19 @@ static int merge_main(int argc, char **argv) {
         } else if (!strcmp(a, "--threshold") && first + 1 < argc) {
             if (threshold_add(argv[first + 1])) return 1;
             first += 2;
+        } else if (!strcmp(a, "--intervals")) {
+            intervals = true;
+            first++;
         } else {
             break;
         }
     }
-    if (first >= argc || !strncmp(argv[first], "--", 2)) {
-        fprintf(stderr, "Usage: wperfk merge [--json] [--threshold E]... <hist files from --hist-out...>\n");
+    if (first >= argc || !strncmp(argv[first], "--", 2) || (intervals && (json || threshold_count()))) {
+        fprintf(stderr, "Usage: wperfk merge [--json] [--threshold E]... <hist files from --hist-out...>\n"
+                        "       wperfk merge --intervals <files from --interval-out...>\n");
         return 1;
     }
+    if (intervals) return merge_intervals(argc - first, argv + first);
 
     static struct hdr_histogram *latency, *u_latency, *connect, *tls;   // reused: merge may run more than once (tests)
     if (!latency) {
@@ -2177,6 +2282,255 @@ static int merge_main(int argc, char **argv) {
     if (total.rate) print_rate_report(&rr, total.rate, u_latency, total.connections, 0);
     thresholds_print(stdout);
     return thresholds_ok ? 0 : 4;
+}
+
+// ---------------------------------------------------------------------------
+// P19: --interval-out. Workers own their interval histograms: at a boundary
+// (checked against the response's completion time, and by a timer when idle)
+// a worker swaps them out with its counter deltas and queues the part. Nothing
+// is locked per response; the queue's mutex is taken once per interval.
+
+static void interval_hand_off(thread *t, bool last) {
+    iv_part *p = calloc(1, sizeof(*p));
+    if (!p) { fprintf(stderr, "out of memory\n"); abort(); }
+    iv_record *r = &p->r;
+    p->thread   = t->index;
+    p->last     = last;
+    r->index    = t->iv_index;
+    r->stage    = -1;
+    r->has_u    = t->iv_u_latency != NULL;
+    r->requests = t->complete - t->iv_complete;
+    r->bytes    = t->bytes - t->iv_bytes;
+    r->errors.connect  = t->errors.connect  - t->iv_errors.connect;
+    r->errors.read     = t->errors.read     - t->iv_errors.read;
+    r->errors.write    = t->errors.write    - t->iv_errors.write;
+    r->errors.timeout  = t->errors.timeout  - t->iv_errors.timeout;
+    r->errors.status   = t->errors.status   - t->iv_errors.status;
+    r->errors.mismatch = t->errors.mismatch - t->iv_errors.mismatch;
+    for (int s = 0; s < 600; s++) r->status[s] = t->status_codes[s] - t->iv_status[s];
+    t->iv_complete = t->complete;
+    t->iv_bytes    = t->bytes;
+    t->iv_errors   = t->errors;
+    memcpy(t->iv_status, t->status_codes, sizeof(t->iv_status));
+    struct hdr_histogram **h[] = { &t->iv_latency, &t->iv_u_latency }, **to[] = { &r->latency, &r->u_latency };
+    for (int i = 0; i < 2; i++) {
+        if (!*h[i] || !(*h[i])->total_count) continue;
+        *to[i] = *h[i];
+        *h[i]  = NULL;
+        if (!last) hdr_init(1, MAX_LATENCY, 3, h[i]);
+    }
+
+    pthread_mutex_lock(&ivs.mutex);
+    if (ivs.tail) ivs.tail->next = p; else ivs.head = p;
+    ivs.tail = p;
+    pthread_mutex_unlock(&ivs.mutex);
+}
+
+static void interval_roll(thread *t, uint64_t now) {
+    while (now >= t->iv_next) {
+        interval_hand_off(t, false);
+        t->iv_index++;
+        // No boundary at or past the end: what completes after it joins the last interval.
+        uint64_t next = warmup_end + (uint64_t) (t->iv_index + 1) * cfg.interval_us;
+        t->iv_next = next < t->stop_at ? next : UINT64_MAX;
+    }
+}
+
+static int interval_tick(aeEventLoop *loop, long long id, void *data) {
+    thread *t = data;
+    uint64_t now = time_us();
+    if (!t->warming) interval_roll(t, now);
+    if (t->iv_next != UINT64_MAX) {   // warmup ending late: look again in 1 ms
+        uint64_t wait = t->warming ? 1000 : t->iv_next > now ? t->iv_next - now : 0;
+        aeCreateTimeEventUs(loop, wait, interval_tick, t, NULL);
+    }
+    return AE_NOMORE;
+}
+
+// "hist":{...}: the bucket counts, sparse, as in `wperfk-hist 1` files.
+static void json_hist(FILE *out, struct hdr_histogram *h) {
+    fprintf(out, "\"hist\":{\"lowest\":%"PRId64",\"highest\":%"PRId64",\"sigfigs\":%"PRId64
+                 ",\"count\":%"PRId64",\"counts\":[", h->lowest_trackable_value,
+            h->highest_trackable_value, h->significant_figures, h->total_count);
+    for (int i = 0, first = 1; i < h->counts_len; i++) {
+        if (!h->counts[i]) continue;
+        fprintf(out, "%s[%d,%"PRId64"]", first ? "" : ",", i, h->counts[i]);
+        first = 0;
+    }
+    fprintf(out, "]}");
+}
+
+static void write_interval(FILE *out, iv_record *r) {
+    static struct hdr_histogram *empty;
+    if (!empty) hdr_init(1, MAX_LATENCY, 3, &empty);
+    fprintf(out, "{\"interval\":%"PRId64",\"start_us\":%"PRIu64",\"end_us\":%"PRIu64",\"nodes\":%"PRIu64
+                 ",\"stage\":", r->index, r->start_us, r->end_us, r->nodes);
+    if (r->stage >= 0) fprintf(out, "%d", r->stage); else fprintf(out, "null");
+    fprintf(out, ",\"requests\":%"PRIu64",\"bytes\":%"PRIu64",", r->requests, r->bytes);
+    json_errors(out, &r->errors);
+    fputc(',', out);
+    json_status_codes(out, r->status);
+    const char *names[] = { "latency", "latency_uncorrected" };
+    struct hdr_histogram *h[] = { r->latency, r->u_latency };
+    for (int i = 0; i < 1 + r->has_u; i++) {
+        struct hdr_histogram *x = h[i] ? h[i] : empty;
+        fprintf(out, ",\"%s\":{", names[i]);
+        json_latency_fields(out, x);
+        fputc(',', out);
+        json_hist(out, x);
+        fputc('}', out);
+    }
+    fprintf(out, "}\n");
+}
+
+// Main thread: merge the queued parts; write each interval every thread is past
+// (final: after the threads ended, so all of them; the last one ends at runtime_us).
+static void interval_drain(bool final, uint64_t runtime_us) {
+    pthread_mutex_lock(&ivs.mutex);
+    iv_part *p = ivs.head;
+    ivs.head = ivs.tail = NULL;
+    pthread_mutex_unlock(&ivs.mutex);
+
+    while (p) {
+        iv_part *next = p->next;
+        // >= 0: a line is written only after every thread handed over a later part
+        int64_t k = MAX(p->r.index - ivs.line, 0);
+        while (k >= ivs.n) {
+            ivs.acc = zrealloc(ivs.acc, (ivs.n + 1) * sizeof(iv_record *));
+            ivs.acc[ivs.n] = zcalloc(sizeof(iv_record));
+            iv_record_clear(ivs.acc[ivs.n++]);
+        }
+        iv_record_add(ivs.acc[k], &p->r);   // per-run counts stay far below the 2^48 cap
+        ivs.through[p->thread] = p->last ? INT64_MAX : p->r.index;
+        iv_record_free(&p->r);
+        free(p);
+        p = next;
+    }
+
+    int64_t ready = INT64_MAX;
+    for (uint64_t i = 0; i < cfg.threads && !final; i++) ready = MIN(ready, ivs.through[i]);
+    uint64_t now = time_us();
+    while (ivs.n && ivs.line <= ready) {
+        // A thread that stopped early (signal, -n) is done before its interval ends:
+        // that last, partial line waits for the final drain, which knows the run's end.
+        if (!final && warmup_end + (uint64_t) (ivs.line + 1) * cfg.interval_us > now) break;
+        iv_record *r = ivs.acc[0];
+        r->index    = ivs.line;
+        r->nodes    = 1;
+        r->start_us = (uint64_t) ivs.line * cfg.interval_us;
+        r->end_us   = r->start_us + cfg.interval_us;
+        if (final && r->end_us > runtime_us) r->end_us = MAX(runtime_us, r->start_us);
+        r->stage    = cfg.stages.count ? stages_index_at(&cfg.stages, r->start_us) : -1;
+        r->has_u    = cfg.rate > 0;
+        write_interval(ivs.out, r);
+        fflush(ivs.out);
+        iv_record_free(r);
+        zfree(r);
+        memmove(ivs.acc, ivs.acc + 1, --ivs.n * sizeof(iv_record *));
+        ivs.line++;
+    }
+}
+
+// One line of any length (NULL at the end). A NUL inside ends it early.
+static char *read_line(FILE *f, char **buf, size_t *cap) {
+    size_t len = 0;
+    for (;;) {
+        if (*cap - len < 2) {
+            *cap = *cap ? *cap * 2 : 4096;
+            *buf = zrealloc(*buf, *cap);
+        }
+        size_t room = MIN(*cap - len, (size_t) INT_MAX);
+        if (!fgets(*buf + len, (int) room, f)) return len ? *buf : NULL;
+        len += strlen(*buf + len);
+        if ((len && (*buf)[len - 1] == '\n') || len + 1 < *cap) return *buf;
+    }
+}
+
+typedef struct {
+    const char *path;
+    FILE *f;
+    long line;
+    bool have;      // r holds this file's next interval
+    iv_record r;
+} iv_input;
+
+// The next interval of in (skipping blank lines). -1: unreadable or malformed.
+static int iv_next_record(iv_input *in, struct hdr_histogram *shape, char **buf, size_t *cap) {
+    int64_t prev = in->have ? in->r.index : -1;
+    in->have = false;
+    char *s;
+    while ((s = read_line(in->f, buf, cap))) {
+        in->line++;
+        if (!s[strspn(s, " \t\r\n")]) continue;
+        const char *err = NULL;
+        if (iv_parse_line(s, &in->r, shape, &err)) {
+            fprintf(stderr, "%s:%ld: %s\n", in->path, in->line, err ? err : "invalid line");
+            return -1;
+        }
+        if (in->r.index < prev) {
+            fprintf(stderr, "%s:%ld: intervals out of order (%"PRId64" after %"PRId64")\n",
+                    in->path, in->line, in->r.index, prev);
+            return -1;
+        }
+        in->have = true;
+        return 0;
+    }
+    if (ferror(in->f)) {
+        fprintf(stderr, "unable to read %s: %s\n", in->path, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+// wperfk merge --intervals <files...>: lines with the same index are added up, in
+// index order. Each file is read in step with the others, so memory stays flat.
+static int merge_intervals(int n, char **paths) {
+    struct hdr_histogram *shape;
+    hdr_init(1, MAX_LATENCY, 3, &shape);
+    iv_input *in = zcalloc(n * sizeof(iv_input));
+    iv_record acc = { 0 };
+    char *buf = NULL;
+    size_t cap = 0;
+    int rc = 0;
+
+    for (int i = 0; i < n && !rc; i++) {
+        in[i].path = paths[i];
+        if (!(in[i].f = fopen(paths[i], "r"))) {
+            fprintf(stderr, "unable to read %s: %s\n", paths[i], strerror(errno));
+            rc = 1;
+        } else if (iv_next_record(&in[i], shape, &buf, &cap)) {
+            rc = 1;
+        }
+    }
+    while (!rc) {
+        int64_t k = INT64_MAX;
+        for (int i = 0; i < n; i++) if (in[i].have) k = MIN(k, in[i].r.index);
+        if (k == INT64_MAX) break;
+        iv_record_clear(&acc);
+        for (int i = 0; i < n && !rc; i++) {
+            while (!rc && in[i].have && in[i].r.index == k) {
+                if (iv_record_add(&acc, &in[i].r)) {
+                    fprintf(stderr, "%s: interval %"PRId64": histogram count too large\n", in[i].path, k);
+                    rc = 1;
+                } else if (iv_next_record(&in[i], shape, &buf, &cap)) {
+                    rc = 1;
+                }
+            }
+        }
+        if (rc) break;
+        acc.index = k;
+        write_interval(stdout, &acc);
+    }
+
+    for (int i = 0; i < n; i++) {
+        if (in[i].f) fclose(in[i].f);
+        iv_record_free(&in[i].r);
+    }
+    iv_record_free(&acc);
+    zfree(in);
+    zfree(buf);
+    free(shape);
+    return rc;
 }
 
 // --prometheus: live counters (unlocked reads: approximate while running;

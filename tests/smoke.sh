@@ -4,7 +4,8 @@
 set -u
 BIN=${1:-./wperfk}
 PY=${PYTHON:-python3}
-HTTP=18080; HTTPS=18443
+OFF=${WPK_PORT_OFFSET:-0}   # shift every port, so parallel runs do not collide
+HTTP=$((18080+OFF)); HTTPS=$((18443+OFF))
 tmp=$(mktemp -d)
 # MSYS2 would rewrite /CN=... as a path for native openssl.exe; no-op elsewhere.
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem" \
@@ -13,11 +14,11 @@ $PY tests/server.py $HTTP </dev/null >/dev/null 2>&1 & p1=$!
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/ck.pem" -out "$tmp/cc.pem" \
   -days 1 -subj /CN=wperfk-client >/dev/null 2>&1
 $PY tests/server.py $HTTPS "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & p2=$!
-MTLS=18444   # requires a client certificate
+MTLS=$((18444+OFF))   # requires a client certificate
 $PY tests/server.py $MTLS "$tmp/c.pem" "$tmp/k.pem" "$tmp/cc.pem" </dev/null >/dev/null 2>&1 & p3=$!
-IDLE=18082   # closes keep-alive connections idle for 0.3 s
+IDLE=$((18082+OFF))   # closes keep-alive connections idle for 0.3 s
 WPK_IDLE=0.3 $PY tests/server.py $IDLE </dev/null >/dev/null 2>&1 & p4=$!
-trap 'kill $p1 $p2 $p3 $p4 2>/dev/null; rm -rf "$tmp"' EXIT
+trap 'kill $p1 $p2 $p3 $p4 $p5 2>/dev/null; rm -rf "$tmp"' EXIT
 sleep 2
 
 fail=0
@@ -136,10 +137,10 @@ expect framing-drop     "d['requests']>50 and d['errors']['read']+d['reconnects'
 # never blocks a release. WPK_SKIP_UNIX=1 skips it anywhere (e.g. Wine lacks AF_UNIX).
 if [ -z "${WPK_SKIP_UNIX:-}" ] && { [ "${OS:-}" != Windows_NT ] || [ -n "${WPK_TEST_UNIX:-}" ]; } &&
    $PY -c "import socket,sys; sys.exit(0 if hasattr(socket,'AF_UNIX') else 1)"; then
-  $PY tests/server.py "unix:$tmp/s.sock" </dev/null >/dev/null 2>&1 & p4=$!
+  $PY tests/server.py "unix:$tmp/s.sock" </dev/null >/dev/null 2>&1 & p5=$!
   sleep 1
   expect unix-socket    "d['requests']>0 and d['errors']['total']==0"   -t1 -c2 -d1s --unix-socket "$tmp/s.sock" http://localhost/
-  kill $p4 2>/dev/null
+  kill $p5 2>/dev/null
 else
   echo "skip unix-socket (no AF_UNIX test server here)"
 fi
@@ -207,7 +208,7 @@ expect no-keepalive-tls "d['errors']['total']==0 and d['requests']>5 and d['tls_
 expect keepalive-timing "d['connections_opened']==2 and d['reconnects']==0 and d['tls_handshakes']==0" -t1 -c2 -d1s $B
 # a listener that accepts only wperfk's startup probe, then closes: every connection is
 # refused. Those are connect errors (not read errors), with no connect time recorded.
-GONE=18083
+GONE=$((18083+OFF))
 $PY -c "
 import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('127.0.0.1', $GONE)); s.listen(8); c, _ = s.accept(); c.close(); s.close()" & gone=$!
@@ -231,7 +232,7 @@ done
 # P17: -p batches any request source. pipecount.py reports how many requests
 # arrived in the first read of a connection: a batch is written in one go.
 pipecount() {   # name expected-count expected-warnings wperfk-args...
-  local name=$1 want=$2 warns=$3 port=18310; shift 3
+  local name=$1 want=$2 warns=$3 port=$((18310+OFF)); shift 3
   $PY tests/pipecount.py $port > "$tmp/pc.out" & local pc=$!
   sleep 0.4
   "$BIN" -t1 -c1 -d1s "$@" http://127.0.0.1:$port/ > "$tmp/pc.log" 2>&1
@@ -240,7 +241,7 @@ pipecount() {   # name expected-count expected-warnings wperfk-args...
   if [ "$got" = "$want" ] && [ "$w" = "$warns" ]; then echo "ok   $name"
   else echo "FAIL $name: $got requests in the first read (want $want), $w -p warnings (want $warns)"; fail=1; fi
 }
-printf 'GET http://127.0.0.1:18310/a\n\nGET http://127.0.0.1:18310/b\n' > "$tmp/pc-targets.txt"
+printf 'GET http://127.0.0.1:%d/a\n\nGET http://127.0.0.1:%d/b\n' $((18310+OFF)) $((18310+OFF)) > "$tmp/pc-targets.txt"
 pipecount pipeline-targets 4 0 -p 4 --targets "$tmp/pc-targets.txt"
 pipecount pipeline-dynamic 4 0 -p 4 -s scripts/counter.lua
 pipecount pipeline-static  5 0 -p 5
@@ -275,7 +276,91 @@ for bad in "--stages 1s:10 -R 10" "--stages 1s:10 -d 5s" "--stages 1s:10 --warmu
   if [ $rc -eq 1 ]; then echo "ok   stages-invalid $bad"; else echo "FAIL stages-invalid $bad rc=$rc"; fail=1; fi
 done
 
-PROM=18990
+# P19: --interval-out. One line per interval, in order, aligned to the run origin (after
+# --warmup); the lines' counts add up to the --json totals and their histograms, bucket
+# by bucket, to the run's (--hist-out); merge --intervals adds the nodes' lines per index.
+ivrun() { # name, wperfk-args...
+  local name=$1; shift
+  "$BIN" -t2 -c4 --interval-out "$tmp/$name.jsonl" --hist-out "$tmp/$name.hist" --json "$@" > "$tmp/$name.json" 2>"$tmp/err" || true
+}
+ivrun iv-closed -d2s --interval 500ms $B
+ivrun iv-rate   -d2s --interval 500ms -R 200 --warmup 1s $B
+ivrun iv-rate2  -d2s --interval 500ms -R 200 --warmup 1s $B
+ivrun iv-stages --stages 1s:100,0s:200,1s:200 $B
+if $PY - "$tmp" <<'PYEOF2'
+import json, sys
+t = sys.argv[1]
+def hist(path, name):   # the bucket counts of one section of a --hist-out file
+    c, cur = {}, None
+    for l in open(path):
+        if l.startswith('hist '): cur = l.split()[1]; continue
+        if l.startswith('end'): cur = None; continue
+        if cur == name: i, n = map(int, l.split()); c[i] = n
+    return c
+def add(c, pairs):
+    for i, n in pairs: c[i] = c.get(i, 0) + n
+for name, n, rate in (('iv-closed', 4, False), ('iv-rate', 4, True), ('iv-stages', 2, True)):
+    d = json.load(open('%s/%s.json' % (t, name)))
+    L = [json.loads(l) for l in open('%s/%s.jsonl' % (t, name))]
+    assert [l['interval'] for l in L] == list(range(n)), (name, [l['interval'] for l in L])
+    step = L[0]['end_us'] - L[0]['start_us']
+    assert all(l['start_us'] == i * step and l['nodes'] == 1 for i, l in enumerate(L)), name
+    assert L[-1]['end_us'] <= d['runtime_us'] and L[-1]['end_us'] > L[-1]['start_us'], name
+    for k in ('requests', 'bytes'):
+        assert sum(l[k] for l in L) == d[k], (name, k, sum(l[k] for l in L), d[k])
+    for k in d['errors']:
+        assert sum(l['errors'][k] for l in L) == d['errors'][k], (name, k)
+    codes = {}
+    for l in L:
+        for c, v in l['status_codes'].items(): codes[c] = codes.get(c, 0) + v
+    assert codes == d['status_codes'], name
+    for key, sect in (('latency', 'latency'), ('latency_uncorrected', 'u_latency')):
+        if not rate and key == 'latency_uncorrected':
+            assert key not in L[0]; continue
+        c = {}
+        for l in L: add(c, l[key]['hist']['counts'])
+        assert c == hist('%s/%s.hist' % (t, name), sect), (name, key)
+        assert sum(c.values()) == sum(l[key]['hist']['count'] for l in L), name
+    assert all(l['stage'] is None for l in L) if name != 'iv-stages' else [l['stage'] for l in L] == [0, 2], name
+PYEOF2
+then echo "ok   interval-out"; else echo "FAIL interval-out"; cat "$tmp/err"; fail=1; fi
+# the run's own p50/p99/max from the merged lines equal --json's (merge recomputes them)
+"$BIN" merge --intervals "$tmp/iv-rate.jsonl" "$tmp/iv-rate2.jsonl" > "$tmp/ivm.jsonl" 2>"$tmp/err"; rc=$?
+if [ $rc -eq 0 ] && $PY - "$tmp" <<'PYEOF2'
+import json, sys
+t = sys.argv[1]
+A, B, M = ([json.loads(l) for l in open('%s/%s.jsonl' % (t, f))] for f in ('iv-rate', 'iv-rate2', 'ivm'))
+assert [m['interval'] for m in M] == sorted({l['interval'] for l in A + B})
+for m in M:
+    parts = [l for l in A + B if l['interval'] == m['interval']]
+    assert m['nodes'] == len(parts) and m['requests'] == sum(p['requests'] for p in parts), m['interval']
+    for key in ('latency', 'latency_uncorrected'):
+        assert m[key]['hist']['count'] == sum(p[key]['hist']['count'] for p in parts)
+        assert m[key]['max'] == max(p[key]['max'] for p in parts)
+PYEOF2
+then echo "ok   merge-intervals"; else echo "FAIL merge-intervals rc=$rc"; cat "$tmp/err"; fail=1; fi
+# all lines of one run merged into one histogram give the run's percentiles
+$PY - "$tmp/iv-rate.jsonl" > "$tmp/ivone.jsonl" <<'PYEOF2'
+import json, sys
+for l in open(sys.argv[1]):
+    d = json.loads(l); d['interval'] = 0; print(json.dumps(d))
+PYEOF2
+"$BIN" merge --intervals "$tmp/ivone.jsonl" > "$tmp/ivall.jsonl" 2>"$tmp/err"
+if $PY -c "
+import json,sys
+m=json.load(open(sys.argv[1])); d=json.load(open(sys.argv[2]))
+for k in ('latency','latency_uncorrected'):
+    assert all(m[k][p]==d[k][p] for p in ('p50','p99','max','min')), (k, m[k], d[k])
+assert m['requests']==d['requests']" "$tmp/ivall.jsonl" "$tmp/iv-rate.json"
+then echo "ok   interval-percentiles"; else echo "FAIL interval-percentiles"; cat "$tmp/ivall.jsonl" "$tmp/err" | head -c 2000; fail=1; fi
+if "$BIN" -t1 -c2 -d1s --interval-out - $B 2>&1 >/dev/null | grep -q '^{"interval":0,'; then echo "ok   interval-stderr"
+else echo "FAIL interval-stderr"; fail=1; fi
+for bad in "--interval 50ms --interval-out $tmp/x" "--interval 1s" "--interval-out /nonexistent/dir/x"; do
+  "$BIN" -t1 -c2 -d1s $bad $B >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 1 ]; then echo "ok   interval-invalid $bad"; else echo "FAIL interval-invalid $bad rc=$rc"; fail=1; fi
+done
+
+PROM=$((18990+OFF))
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!
 sleep 1.5
 if $PY - $PROM <<'PYEOF2'

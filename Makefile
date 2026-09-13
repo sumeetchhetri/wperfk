@@ -55,7 +55,7 @@ ifeq ($(STATIC),1)
 endif
 
 SRC  := wrk.c net.c ssl.c aprintf.c stats.c script.c units.c \
-		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c thresholds.c stages.c $(WIN_SRC)
+		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c thresholds.c stages.c intervals.c $(WIN_SRC)
 BIN  := wperfk$(EXE)
 
 LLHTTP_OBJ := $(ODIR)/llhttp_api.o $(ODIR)/llhttp_http.o $(ODIR)/llhttp.o
@@ -149,8 +149,8 @@ check: $(UNIT_BIN)
 # so it is instrumented; run them with tests/fuzz.sh.
 FUZZ_CC      ?= clang
 FUZZ_FLAGS   ?= -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined
-FUZZ_TARGETS := threshold args hist targets
-FUZZ_OBJ     := $(filter-out $(ODIR)/wrk.o $(ODIR)/thresholds.o $(ODIR)/units.o $(ODIR)/stages.o,$(OBJ))
+FUZZ_TARGETS := threshold args hist targets intervals
+FUZZ_OBJ     := $(filter-out $(ODIR)/wrk.o $(ODIR)/thresholds.o $(ODIR)/units.o $(ODIR)/stages.o $(ODIR)/intervals.o,$(OBJ))
 
 fuzz: $(FUZZ_OBJ)
 	@for t in $(FUZZ_TARGETS); do \

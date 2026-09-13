@@ -1,0 +1,3 @@
+{"interval":0,"stage":1,"nodes":2,"errors":{"read":1},"status_codes":{"200":3},"latency":{"hist":{"lowest":1,"highest":86400000000,"sigfigs":3,"counts":[[5,2],[900,1]]}}}
+
+{"interval":2,"latency_uncorrected":null,"x":[true,false,"\u00e9"]}

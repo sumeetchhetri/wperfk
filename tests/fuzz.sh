@@ -4,7 +4,7 @@
 set -u
 SECONDS_EACH=${1:-30}
 fail=0
-for t in threshold args hist targets; do
+for t in threshold args hist targets intervals; do
   bin=obj/fuzz-$t
   [ -x "$bin" ] || { echo "missing $bin: run make fuzz"; exit 1; }
   corpus=$(mktemp -d)

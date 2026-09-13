@@ -8,6 +8,7 @@
 
 #define MAX(X, Y) ((X) > (Y) ? (X) : (Y))
 #define MIN(X, Y) ((X) < (Y) ? (X) : (Y))
+#define HIST_MAX_TOTAL (INT64_C(1) << 48)   // merge: largest accepted request count
 
 typedef struct {
     uint32_t connect;

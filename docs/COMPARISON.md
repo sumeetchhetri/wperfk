@@ -34,12 +34,12 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 | Per-endpoint stats | **✗** (aggregate only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ tags | ✓ | ✓ | ✓ |
 | Data feeders (CSV, shared) | ◐ Lua per thread | ◐ | ◐ | ✗ | ✗ | ✗ | ✗ | ✓ SharedArray | ✓ feeders | ✓ | ✓ |
 | Live metrics | ✓ Prometheus pull, `--progress` | ✗ | ✗ | ✓ TUI | ✗ | ✓ bar | ✗ | ✓ many outputs | ✓ | ✓ web UI | ✓ |
-| Time-series output | **✗** | ✗ | ✗ | ◐ | ✓ per-request log | ✗ | ✗ | ✓ JSON, CSV, Prometheus RW, OTel, Influx | ✓ | ✓ CSV | ✓ JTL |
+| Time-series output | ✓ `--interval-out` JSON lines, mergeable (P19) | ✗ | ✗ | ◐ | ✓ per-request log | ✗ | ✗ | ✓ JSON, CSV, Prometheus RW, OTel, Influx | ✓ | ✓ CSV | ✓ JTL |
 | HTML report | **✗** | ✗ | ✗ | ✗ | ✓ plot | ✗ | ✗ | ✓ web dashboard | ✓ (its main selling point) | ✓ | ✓ |
 | Distributed | ◐ exact offline `merge` | ✗ | ✗ | ✗ | ◐ merge result files | ✗ | ✗ | ◐ k6-operator / cloud | ◐ Enterprise only | ✓ master/worker | ✓ (painful) |
 | Static prebuilt binaries | ✓ Linux, macOS, Windows x64+ARM64, FreeBSD | ✗ | ✗ | ✓ | ✓ | ✓ | distro pkgs | ✓ | ✗ (JVM) | ✗ (pip) | ✗ (JVM) |
 | Licence | Apache 2.0 | Modified Apache 2.0 | Apache 2.0 | MIT | MIT | MIT | MIT | **AGPL 3.0** | Apache 2.0 | MIT | Apache 2.0 |
-| **Feature coverage** | **61%** | **17%** | **22%** | **36%** | **36%** | **25%** | **25%** | **86%** | **78%** | **67%** | **69%** |
+| **Feature coverage** | **67%** | **17%** | **22%** | **36%** | **36%** | **25%** | **25%** | **86%** | **78%** | **67%** | **69%** |
 
 **Feature coverage** scores the 18 feature rows above: ✓ = 1, ◐ = ½, ✗ = 0, every row weighted equally. Engine and Licence are not scored. Any scripting language counts as ✓; "via Lua", "Lua" (a check you write yourself) and "distro pkgs" count as ½. The score measures breadth only, not speed, accuracy or quality. Class B frameworks score higher by design, because most of these rows are their territory. Within class A, compare wperfk with wrk, wrk2, oha and vegeta. The row is recomputed as each phase lands.
 
@@ -67,7 +67,7 @@ Ranked by how often the gap makes someone choose another tool.
 | G2 ✅ P18 | **No load shapes (only constant `-R`)** | k6, Gatling, Locust, vegeta (pacers) | Step and ramp tests find the knee of the latency curve. That is the most common question a load test answers. | `--stages 30s:100,2m:5000,30s:0` (rate) and the same for `-c` in closed mode. wrk2 schedules per connection (`R/c` per connection), so make the per-connection schedule a function of elapsed time. Phase markers go in `--json` and the time series. |
 | G3 ✅ P12 | **No SLO thresholds** | k6 thresholds, Gatling assertions | `--expect-*` checks correctness, not performance. CI pipelines need "fail if p99 > 250 ms". This is k6's main CI feature. | `--threshold 'p99<250ms' --threshold 'errors<0.1%' --threshold 'rps>900'`. Evaluate against the existing HdrHistograms. Exit code 4. Optional `abort` to stop early, like k6's `abortOnFail`. Little code. |
 | G4 ✅ P12 | **No warning when the target rate is not reached** | k6 (`dropped_iterations`) | With `-R 50000 -c 10`, the schedule falls behind. The latency is correctly inflated, but nothing tells the user why. People blame the server. | Track scheduled vs sent per connection. Report `rate_achieved` and `schedule_lag_max` in text and JSON. Warn when achieved < 95% of target or lag > 1 s, and suggest raising `-c`. |
-| G5 | **No time-series output** | k6, Gatling, vegeta, Locust, JMeter | An end-of-run summary hides the moment latency spiked, a GC pause, or autoscaling. Prometheus pull is approximate and misses short runs. | `--interval-log FILE` in the standard **HdrHistogram interval log** format (one histogram per second). Existing tools such as HistogramLogAnalyzer read it, and it stays exactly mergeable across nodes, which none of the competitors can say. Add OTLP / Prometheus remote-write push later. |
+| G5 ✅ P19 | **No time-series output** | k6, Gatling, vegeta, Locust, JMeter | An end-of-run summary hides the moment latency spiked, a GC pause, or autoscaling. Prometheus pull is approximate and misses short runs. | Done as `--interval-out FILE`: one JSON line per interval (default 1 s), aligned to the run origin, with counts, errors, status codes, stage and the exact HdrHistogram buckets as sparse pairs; `wperfk merge --intervals` merges nodes by index, which none of the competitors can do exactly. Not the HdrHistogram interval log format: its V2 encoding needs zlib, and GATF reads JSON. Push (OTLP, remote-write) stays in GATF. |
 
 ### Tier 2: these make it a good tool
 
@@ -109,7 +109,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P16 | Microsecond send scheduling; corrected latency counts only server-caused delay | G20 | ✅ |
 | P17 | Pipelining for every request source | G19 | ✅ |
 | P18 | `--stages` for rate and connections (what GATF's open-model stages drive) | G2 | ✅ |
-| P19 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | |
+| P19 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | ✅ |
 | P20 | Per-target stats in `--json` | G6 | |
 | P21 | Targets on several origins | G7 | |
 | P22 | HTTP/2 (h2, h2c) via nghttp2 | G1 | |

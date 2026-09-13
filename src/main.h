@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <getopt.h>
+#include <limits.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -103,6 +104,12 @@ static bool have_source_for(int);
 static rate_report make_rate_report(uint64_t, uint64_t, double, uint64_t,
                                     struct hdr_histogram *, uint64_t, uint64_t);
 static void print_stages(FILE *, bool, uint64_t);
+static void interval_hand_off(thread *, bool);
+static void interval_roll(thread *, uint64_t);
+static int interval_tick(aeEventLoop *, long long, void *);
+static void interval_drain(bool, uint64_t);
+static void write_interval(FILE *, iv_record *);
+static int merge_intervals(int, char **);
 static void print_rate_report(const rate_report *, uint64_t, struct hdr_histogram *,
                               uint64_t, uint64_t);
 
