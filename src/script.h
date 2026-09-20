@@ -23,6 +23,8 @@ void script_request(lua_State *, char **, size_t *);
 void script_request_batch(lua_State *, char **, size_t *, uint64_t);
 void script_response(lua_State *, int, buffer *, buffer *);
 size_t script_verify_request(lua_State *L);
+size_t script_verify_buffer(const char *, size_t, const char *);
+uint64_t script_targets_fetch(lua_State *, target **);
 
 bool script_is_static(lua_State *);
 bool script_want_response(lua_State *L);

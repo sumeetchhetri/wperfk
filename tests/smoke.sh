@@ -359,6 +359,40 @@ for bad in "--interval 50ms --interval-out $tmp/x" "--interval 1s" "--interval-o
   "$BIN" -t1 -c2 -d1s $bad $B >/dev/null 2>&1; rc=$?
   if [ $rc -eq 1 ]; then echo "ok   interval-invalid $bad"; else echo "FAIL interval-invalid $bad rc=$rc"; fail=1; fi
 done
+# P20: per-target stats. Each target's requests match what the server saw, errors
+# land on the target that caused them (also when -p pipelines targets), and the
+# slow target's latency is its own.
+cat > "$tmp/pt.txt" <<EOF
+GET http://127.0.0.1:$HTTP/pt-a
+
+POST http://127.0.0.1:$HTTP/expect-post
+
+GET http://127.0.0.1:$HTTP/slow
+EOF
+pt_check() {   # name wperfk-args...
+  local name=$1; shift
+  reset
+  "$BIN" --json "$@" --targets "$tmp/pt.txt" 2>"$tmp/err" > "$tmp/out.json"
+  if hits | $PY -c "
+import json, sys
+h = json.load(sys.stdin); d = json.load(open(sys.argv[1])); t = d['targets']
+assert [x['url'].rsplit('/', 1)[1] for x in t] == ['pt-a', 'expect-post', 'slow'], t
+assert [x['method'] for x in t] == ['GET', 'POST', 'GET']
+seen = [h.get('GET /pt-a', 0), h.get('POST /expect-post', 0), h.get('GET /slow', 0)]
+assert sum(x['requests'] for x in t) == d['requests'] > 0
+for x, s in zip(t, seen): assert 0 <= s - x['requests'] <= d['connections'] * d['pipeline'], (x, s)
+assert [x['errors']['status'] for x in t] == [0, t[1]['requests'], 0] and t[1]['requests'] > 0
+assert t[1]['errors']['total'] == d['errors']['status'] == d['errors']['total']
+assert d['pipeline'] > 1 or t[0]['latency']['p50'] < 30000 <= t[2]['latency']['p50'], t
+" "$tmp/out.json"; then echo "ok   $name"; else echo "FAIL $name"; cat "$tmp/out.json" "$tmp/err"; fail=1; fi
+}
+pt_check targets-stats        -t2 -c4 -d1s
+pt_check targets-stats-rate   -t1 -c3 -d2s -R 60
+pt_check targets-stats-pipe   -t1 -c2 -d1s -p 3
+out=$("$BIN" -t1 -c2 -d1s --latency --targets "$tmp/pt.txt" 2>&1)
+if echo "$out" | grep -q "^Targets" && echo "$out" | grep -qE "^ +3  GET +http://127.0.0.1:$HTTP/slow"; then echo "ok   targets-table"
+else echo "FAIL targets-table"; echo "$out"; fail=1; fi
+expect targets-null     "d['targets'] is None" -t1 -c2 -d1s $B
 
 PROM=$((18990+OFF))
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!

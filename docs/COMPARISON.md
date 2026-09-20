@@ -31,7 +31,7 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 | WebSocket / gRPC | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ / ✓ | ✓ / ◐ | ◐ | ◐ |
 | Response checks | ✓ `--expect-*`, Lua | Lua | Lua | ✗ | ✗ | ✗ | ✗ | ✓ checks | ✓ | ✓ | ✓ |
 | **SLO thresholds → exit code** | ✓ `--threshold` (P12) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ assertions | ◐ | ◐ |
-| Per-endpoint stats | **✗** (aggregate only) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ tags | ✓ | ✓ | ✓ |
+| Per-endpoint stats | ◐ per `--targets` entry (P20), not for Lua scripts | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ tags | ✓ | ✓ | ✓ |
 | Data feeders (CSV, shared) | ◐ Lua per thread | ◐ | ◐ | ✗ | ✗ | ✗ | ✗ | ✓ SharedArray | ✓ feeders | ✓ | ✓ |
 | Live metrics | ✓ Prometheus pull, `--progress` | ✗ | ✗ | ✓ TUI | ✗ | ✓ bar | ✗ | ✓ many outputs | ✓ | ✓ web UI | ✓ |
 | Time-series output | ✓ `--interval-out` JSON lines, mergeable (P19) | ✗ | ✗ | ◐ | ✓ per-request log | ✗ | ✗ | ✓ JSON, CSV, Prometheus RW, OTel, Influx | ✓ | ✓ CSV | ✓ JTL |
@@ -39,7 +39,7 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 | Distributed | ◐ exact offline `merge` | ✗ | ✗ | ✗ | ◐ merge result files | ✗ | ✗ | ◐ k6-operator / cloud | ◐ Enterprise only | ✓ master/worker | ✓ (painful) |
 | Static prebuilt binaries | ✓ Linux, macOS, Windows x64+ARM64, FreeBSD | ✗ | ✗ | ✓ | ✓ | ✓ | distro pkgs | ✓ | ✗ (JVM) | ✗ (pip) | ✗ (JVM) |
 | Licence | Apache 2.0 | Modified Apache 2.0 | Apache 2.0 | MIT | MIT | MIT | MIT | **AGPL 3.0** | Apache 2.0 | MIT | Apache 2.0 |
-| **Feature coverage** | **67%** | **17%** | **22%** | **36%** | **36%** | **25%** | **25%** | **86%** | **78%** | **67%** | **69%** |
+| **Feature coverage** | **69%** | **17%** | **22%** | **36%** | **36%** | **25%** | **25%** | **86%** | **78%** | **67%** | **69%** |
 
 **Feature coverage** scores the 18 feature rows above: ✓ = 1, ◐ = ½, ✗ = 0, every row weighted equally. Engine and Licence are not scored. Any scripting language counts as ✓; "via Lua", "Lua" (a check you write yourself) and "distro pkgs" count as ½. The score measures breadth only, not speed, accuracy or quality. Class B frameworks score higher by design, because most of these rows are their territory. Within class A, compare wperfk with wrk, wrk2, oha and vegeta. The row is recomputed as each phase lands.
 
@@ -73,7 +73,7 @@ Ranked by how often the gap makes someone choose another tool.
 
 | # | Gap | Approach |
 |---|---|---|
-| G6 | **Aggregate-only stats for `--targets`/HAR.** The user can't see which endpoint is slow. | One histogram per target (they're fixed-size). Add `--group-by target` in text and JSON. A Lua `wrk.tag(name)` call in `request()` gives the same for scripts. |
+| G6 ✅ P20 | **Aggregate-only stats for `--targets`/HAR.** The user can't see which endpoint is slow. | One histogram per target (they're fixed-size). Add `--group-by target` in text and JSON. A Lua `wrk.tag(name)` call in `request()` gives the same for scripts. |
 | G7 | **All targets must share one origin.** A real HAR session spans API, auth and CDN, and those requests are skipped. | One connection pool per origin per thread. Even simple version: allow N origins, round-robin as now. |
 | G8 → GATF | **No shared data across threads.** Lua environments are per thread, so `users.csv` has to be split by hand. Gatling feeders and k6 `SharedArray` handle this. | `--data users.csv`, loaded once, read-only and shared, plus an atomic cursor: `wrk.data.next()`. No general shared mutable state; that keeps it lock-free. |
 | G9 ✅ P15 | **No published, reproducible benchmark.** The README says "best engineered" but shows no evidence. Also no proof that the llhttp swap, Windows shim and new counters didn't make it slower than wrk. | Add a `bench/` harness with a fixed server (nginx or a Go hello-world, pinned with `taskset`). Compare wrk, wrk2, wperfk, oha, vegeta, bombardier and k6 on: max req/s per client core, client CPU at a fixed 10k req/s, RSS at 10k connections, and the latency floor added by the tool. Run it in CI as a regression gate against wrk. |
@@ -110,7 +110,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P17 | Pipelining for every request source | G19 | ✅ |
 | P18 | `--stages` for rate and connections (what GATF's open-model stages drive) | G2 | ✅ |
 | P19 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | ✅ |
-| P20 | Per-target stats in `--json` | G6 | |
+| P20 | Per-target stats in `--json` | G6 | ✅ |
 | P21 | Targets on several origins | G7 | |
 | P22 | HTTP/2 (h2, h2c) via nghttp2 | G1 | |
 | P23 | HTTP/3 via ngtcp2 + nghttp3 | G1 | |

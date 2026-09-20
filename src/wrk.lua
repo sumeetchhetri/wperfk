@@ -45,11 +45,11 @@ function wrk.init(args)
       if type(request) == "function" then
          wrk.fail("--targets cannot be combined with a script that defines request()")
       end
-      local reqs = wrk.load_targets(wrk.targets_file)
-      local n, i = #reqs, 0
-      _G.request = function()   -- one target per call; -p batches them (in C)
-         i = i % n + 1
-         return reqs[i]
+      -- C serves the targets (round-robin, -p batches) and keeps per-target stats
+      local reqs, meta = wrk.load_targets(wrk.targets_file)
+      wrk.targets = {}
+      for i, r in ipairs(reqs) do
+         wrk.targets[i] = { request = r, method = meta[i].method, url = meta[i].url }
       end
       return
    end
@@ -228,7 +228,8 @@ local function load_har(file, data, want)
       if scheme and r.method and origin(scheme, host, port) == want then
          -- percent-encode anything outside printable ASCII (hand-edited HARs)
          path = path:gsub("[^\33-\126]", function(c) return string.format("%%%02X", c:byte()) end)
-         local t = { method = r.method, path = path ~= "" and path or "/", headers = {} }
+         local t = { method = r.method, path = path ~= "" and path or "/", headers = {},
+                     url = scheme .. "://" .. auth .. (path ~= "" and path or "/") }
          for _, h in ipairs(r.headers or {}) do
             local name = tostring(h.name or "")
             if name ~= "" and name:sub(1, 1) ~= ":" and not skip_har_header[name:lower()] then
@@ -285,7 +286,7 @@ function wrk.load_targets(file)
             wrk.fail(where .. url .. " is not on " .. want .. " (all targets must share one origin)")
          end
          if path == "" then path = "/" elseif path:sub(1, 1) ~= "/" then path = "/" .. path end
-         cur = { method = method, path = path, headers = {} }
+         cur = { method = method, path = path, headers = {}, url = scheme .. "://" .. auth .. path }
          targets[#targets+1] = cur
       elseif line:sub(1, 1) == "@" then
          local bf, berr = io.open(line:sub(2), "rb")
@@ -300,14 +301,15 @@ function wrk.load_targets(file)
    end
    if #targets == 0 then wrk.fail(file .. ": no targets on " .. want) end
 
-   local reqs = {}
+   local reqs, meta = {}, {}
    for i, t in ipairs(targets) do
       local headers = {}
       for name, value in pairs(wrk.headers) do headers[name] = value end
       for name, value in pairs(t.headers) do headers[name] = value end
       reqs[i] = format_target(t.method, t.path, headers, t.body or wrk.body)
+      meta[i] = { method = t.method, url = t.url }
    end
-   return reqs
+   return reqs, meta
 end
 
 return wrk

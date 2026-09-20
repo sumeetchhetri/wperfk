@@ -561,6 +561,48 @@ static void test_stages(void) {
     }
 }
 
+// --targets: batches of consecutive targets, and which target each response belongs to.
+static void test_target_batches(void) {
+    target t[3] = { { "A", 1, "GET", "u1" }, { "BB", 2, "GET", "u2" }, { "CCC", 3, "POST", "u3" } };
+    target_stats ts[3];
+    thread th;
+    connection c;
+    memset(ts, 0, sizeof(ts));
+    memset(&th, 0, sizeof(th));
+    memset(&c, 0, sizeof(c));
+    th.tstats = ts;
+    c.thread  = &th;
+    targets = t;
+    target_count = 3;
+
+    cfg.batch = cfg.pipeline = 1;
+    next_targets(&th, &c);
+    CHECK(c.request == t[0].request && c.length == 1 && th.tnext == 1);
+    c.has_pending = true;
+    c.pending = 1;
+    CHECK(target_in_flight(&c) == &ts[0]);
+    next_targets(&th, &c);
+    next_targets(&th, &c);
+    CHECK(c.request == t[2].request && th.tnext == 0);
+
+    cfg.batch = cfg.pipeline = 4;   // wraps: C A B C
+    th.tnext = 2;
+    next_targets(&th, &c);
+    CHECK(c.length == 9 && !memcmp(c.request, "CCCABBCCC", 9) && th.tnext == 0);
+    c.pending = 4;
+    CHECK(target_in_flight(&c) == &ts[2]);
+    c.pending = 3;
+    CHECK(target_in_flight(&c) == &ts[0]);
+    c.pending = 1;
+    CHECK(target_in_flight(&c) == &ts[2]);
+    c.has_pending = false;
+    CHECK(target_in_flight(&c) == NULL);   // nothing in flight: not attributable
+    zfree(c.tbuf);
+    targets = NULL;
+    target_count = 0;
+    cfg.batch = cfg.pipeline = 0;
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     test_scan_rate();
@@ -578,6 +620,7 @@ int main(int argc, char **argv) {
 #endif
     test_timer_precision();
     test_targets(dir);
+    test_target_batches();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

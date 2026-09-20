@@ -88,6 +88,9 @@ static uint64_t stage_req_total[MAX_STAGES];
 static int      threads_running = 0;
 static thread  *all_threads     = NULL;
 static char    *run_url         = NULL;
+static target  *targets         = NULL;   // --targets, loaded once (thread 0's Lua)
+static uint64_t target_count    = 0;
+static uint64_t target_hists    = 0;      // targets [0, target_hists) have latency histograms
 
 // --interval-out: each worker hands every finished interval (counter deltas and
 // its own histograms, swapped out) to this queue; the main thread merges the
@@ -315,10 +318,12 @@ int main(int argc, char **argv) {
                 exit(1);
             }
             uint64_t pipeline = cfg.pipeline;
-            uint64_t per_call = script_verify_request(t->L);   // requests in one request() result
-            cfg.dynamic  = !script_is_static(t->L);
+            uint64_t per_call = cfg.targets ? 1 : script_verify_request(t->L);   // requests in one request() result
+            cfg.dynamic  = !cfg.targets && !script_is_static(t->L);
             cfg.pipeline = per_call;
-            if (cfg.dynamic && pipeline > 1) {
+            if (cfg.targets) {
+                targets_init(t->L, pipeline);
+            } else if (cfg.dynamic && pipeline > 1) {
                 if (per_call == 1) {        // request() returns one: batch -p of them
                     cfg.batch    = pipeline;
                     cfg.pipeline = pipeline;
@@ -439,6 +444,7 @@ int main(int argc, char **argv) {
         }
     }
     conn_report cr = { .reconnects = reconnects, .connect = connect_histogram, .tls = tls_histogram };
+    targets_merge(threads);
 
     long double runtime_s   = runtime_us / 1000000.0;
     long double req_per_s   = complete   / runtime_s;
@@ -508,6 +514,7 @@ int main(int argc, char **argv) {
                           complete_run ? MAX(cfg.pipeline, 1) : 0);
     }
     print_stages(stdout, false, runtime_us);
+    if (cfg.latency) print_targets(stdout, false);
 
     run_result result = {
         .latency = latency_histogram, .requests = complete, .rps = (double) req_per_s,
@@ -635,8 +642,14 @@ void *thread_main(void *arg) {
     char *request = NULL;
     size_t length = 0;
 
-    if (!cfg.dynamic) {
+    if (!cfg.dynamic && !target_count) {
         script_request(thread->L, &request, &length);
+    }
+    if (target_count) {
+        thread->tstats = zcalloc(target_count * sizeof(target_stats));
+        for (uint64_t k = 0; k < target_hists; k++) {
+            hdr_init(1, MAX_LATENCY, TARGET_SIGFIGS, &thread->tstats[k].latency);
+        }
     }
 
     double throughput = (thread->throughput / 1000000.0) / thread->connections;
@@ -799,6 +812,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
     thread->mean     = (uint64_t) mean;
     hdr_reset(thread->latency_histogram);
     hdr_reset(thread->u_latency_histogram);
+    for (uint64_t k = 0; k < target_hists; k++) hdr_reset(thread->tstats[k].latency);
 
     thread->start    = time_us();
     thread->interval = interval;
@@ -856,6 +870,12 @@ static int end_warmup(aeEventLoop *loop, long long id, void *data) {
     thread->iv_complete = thread->iv_bytes = 0;
     memset(&thread->iv_errors, 0, sizeof(thread->iv_errors));
     memset(thread->iv_status, 0, sizeof(thread->iv_status));
+    for (uint64_t k = 0; k < target_count; k++) {
+        target_stats *ts = &thread->tstats[k];
+        ts->requests = 0;
+        memset(&ts->errors, 0, sizeof(ts->errors));
+        if (ts->latency) hdr_reset(ts->latency);
+    }
     thread->start   = time_us();
     thread->warming = false;
     return AE_NOMORE;
@@ -871,6 +891,8 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
     for (uint64_t i = 0; i < thread->connections; i++, c++) {
         if (c->has_pending && maxAge > c->start) {   // idle connections cannot time out
             thread->errors.timeout++;
+            target_stats *ts = target_in_flight(c);
+            if (ts) ts->errors.timeout++;
         }
     }
 
@@ -996,6 +1018,38 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
     return AE_NOMORE;
 }
 
+// --targets: the next cfg.batch targets of this thread's round-robin, written as one batch.
+static void next_targets(thread *t, connection *c) {
+    c->tfirst = t->tnext;
+    t->tnext  = (t->tnext + cfg.batch) % target_count;
+    if (cfg.batch == 1) {   // no copy: write the shared request directly
+        c->request = targets[c->tfirst].request;
+        c->length  = targets[c->tfirst].length;
+        return;
+    }
+    size_t total = 0;
+    for (uint64_t i = 0; i < cfg.batch; i++) total += targets[(c->tfirst + i) % target_count].length;
+    if (total > c->tcap) {
+        c->tbuf = zrealloc(c->tbuf, total);
+        c->tcap = total;
+    }
+    char *p = c->tbuf;
+    for (uint64_t i = 0; i < cfg.batch; i++) {
+        target *g = &targets[(c->tfirst + i) % target_count];
+        memcpy(p, g->request, g->length);
+        p += g->length;
+    }
+    c->request = c->tbuf;
+    c->length  = total;
+}
+
+// The target whose response is next on this connection: responses arrive in
+// request order, so it is the batch's first plus the responses already in.
+static target_stats *target_in_flight(connection *c) {
+    if (!target_count || !c->has_pending || !c->pending || c->pending > cfg.pipeline) return NULL;
+    return &c->thread->tstats[(c->tfirst + cfg.pipeline - c->pending) % target_count];
+}
+
 static int response_begin(llhttp_t *parser) {
     connection *c = parser->data;
     c->in_response = true;
@@ -1030,12 +1084,15 @@ static int response_complete(llhttp_t *parser) {
 
     thread->complete++;
     thread->requests++;
+    target_stats *ts = target_in_flight(c);
+    if (ts) ts->requests++;
     int stage_now = cfg.stages.count && !thread->warming
                   ? stages_index_at(&cfg.stages, now > cfg.stages_origin ? now - cfg.stages_origin : 0) : -1;
     if (stage_now >= 0) thread->stage_requests[stage_now]++;
 
     if (status > 399) {
         thread->errors.status++;
+        if (ts) ts->errors.status++;
         if (cfg.bailout) report_errors(thread);
     }
     if (status > 0 && status < 600) {
@@ -1045,6 +1102,7 @@ static int response_complete(llhttp_t *parser) {
     if ((cfg.expect_status_set && (status <= 0 || status >= 600 || !cfg.expect_status[status])) ||
         (cfg.expect_body && !contains(c->body.buffer, c->body.cursor - c->body.buffer, cfg.expect_body))) {
         thread->errors.mismatch++;
+        if (ts) ts->errors.mismatch++;
         if (cfg.bailout) report_errors(thread);
     }
 
@@ -1115,6 +1173,7 @@ static int response_complete(llhttp_t *parser) {
         if (thread->iv_latency)   hdr_record_value(thread->iv_latency, expected_latency_timing);
         if (thread->iv_u_latency) hdr_record_value(thread->iv_u_latency, actual_latency_timing);
         if (stage_now >= 0) hdr_record_value(thread->stage_histogram[stage_now], expected_latency_timing);
+        if (ts && ts->latency) hdr_record_value(ts->latency, expected_latency_timing);
     }
 
     if (last) {
@@ -1206,7 +1265,9 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
         c->latest_write = time_us();
     }
 
-    if (!c->written && cfg.dynamic) {
+    if (!c->written && target_count) {
+        next_targets(thread, c);
+    } else if (!c->written && cfg.dynamic) {
         if (cfg.batch > 1) script_request_batch(thread->L, &c->request, &c->length, cfg.batch);
         else               script_request(thread->L, &c->request, &c->length);
     }
@@ -1253,6 +1314,8 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
 
   error:
     thread->errors.write++;
+    target_stats *ts = target_in_flight(c);
+    if (ts) ts->errors.write++;
     reconnect_socket(thread, c);
 }
 
@@ -1291,6 +1354,8 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
 
   error:
     c->thread->errors.read++;
+    target_stats *ts = target_in_flight(c);
+    if (ts) ts->errors.read++;
     reconnect_socket(c->thread, c);
 }
 
@@ -1799,6 +1864,7 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     fputc(',', out);
     json_latency(out, "tls", cr->tls);
     print_stages(out, true, runtime_us);
+    print_targets(out, true);
     thresholds_json(out);
     fprintf(out, "}\n");
 }
@@ -1839,6 +1905,97 @@ static void print_stages(FILE *out, bool json, uint64_t runtime_us) {
         }
     }
     if (json) fputc(']', out);
+}
+
+// --targets: copy the targets from thread 0's Lua state and check that each is one request.
+static void targets_init(lua_State *L, uint64_t pipeline) {
+    target_count = script_targets_fetch(L, &targets);
+    for (uint64_t k = 0; k < target_count; k++) {
+        char what[48];
+        snprintf(what, sizeof(what), "target %"PRIu64" (%s)", k + 1, targets[k].method);
+        size_t n = script_verify_buffer(targets[k].request, targets[k].length, what);
+        if (n != 1) {
+            fprintf(stderr, "%s: %zu requests, expected 1\n", what, n);
+            exit(1);
+        }
+    }
+    cfg.pipeline = cfg.batch = MAX(pipeline, 1);   // -p N: N consecutive targets per batch
+    script_targets(NULL);   // the other threads need not parse the file again
+
+    // Per-target latency only where it is reported, within a memory budget.
+    if (cfg.json || cfg.latency) {
+        struct hdr_histogram *h;
+        hdr_init(1, MAX_LATENCY, TARGET_SIGFIGS, &h);
+        uint64_t per = hdr_get_memory_size(h) * cfg.threads;
+        free(h);
+        target_hists = MIN(target_count, (uint64_t) TARGET_HIST_BUDGET / per);
+        if (target_hists < target_count) {
+            fprintf(stderr, "warning: per-target latency kept for the first %"PRIu64" of %"PRIu64
+                    " targets (%"PRIu64" MB cap; fewer threads allow more)\n",
+                    target_hists, target_count, (uint64_t) (TARGET_HIST_BUDGET >> 20));
+        }
+    }
+}
+
+// Add every thread's per-target stats into thread 0's.
+static void targets_merge(thread *threads) {
+    for (uint64_t i = 1; i < cfg.threads; i++) {
+        for (uint64_t k = 0; k < target_count; k++) {
+            target_stats *to = &threads[0].tstats[k], *from = &threads[i].tstats[k];
+            to->requests += from->requests;
+            to->errors.read     += from->errors.read;
+            to->errors.write    += from->errors.write;
+            to->errors.timeout  += from->errors.timeout;
+            to->errors.status   += from->errors.status;
+            to->errors.mismatch += from->errors.mismatch;
+            if (to->latency) hdr_add(to->latency, from->latency);
+        }
+    }
+}
+
+// Per-target results (after targets_merge): JSON array, or a table for --latency.
+static void print_targets(FILE *out, bool json) {
+    target_stats *all = target_count && all_threads ? all_threads[0].tstats : NULL;
+    if (json && !all) { fprintf(out, ",\"targets\":null"); return; }
+    if (!all) return;
+    if (json) {
+        fprintf(out, ",\"targets\":[");
+    } else {
+        fprintf(out, "Targets (latency %s):\n     #  %-7s %-44s  Requests    Errors       p50       p99       max\n",
+                cfg.rate ? "corrected" : "per response", "Method", "URL");
+    }
+    for (uint64_t k = 0; k < target_count; k++) {
+        target_stats *ts = &all[k];
+        errors *e = &ts->errors;
+        uint64_t total = (uint64_t) e->read + e->write + e->timeout + e->status + e->mismatch;
+        struct hdr_histogram *h = ts->latency;
+        if (json) {
+            fprintf(out, "%s{\"method\":", k ? "," : "");
+            json_string(out, targets[k].method);
+            fprintf(out, ",\"url\":");
+            json_string(out, targets[k].url);
+            fprintf(out, ",\"requests\":%"PRIu64",\"errors\":{\"total\":%"PRIu64",\"read\":%u,\"write\":%u"
+                         ",\"timeout\":%u,\"status\":%u,\"mismatch\":%u},",
+                    ts->requests, total, e->read, e->write, e->timeout, e->status, e->mismatch);
+            if (h) json_latency(out, "latency", h); else fprintf(out, "\"latency\":null");
+            fputc('}', out);
+        } else if (k < TARGET_TEXT_ROWS) {
+            const char *url = targets[k].url;
+            size_t len = strlen(url);
+            bool cut = len > 44;
+            bool have = h && h->total_count;
+            fprintf(out, "  %4"PRIu64"  %-7.7s %-*.*s%s  %8"PRIu64"  %8"PRIu64"  %8s  %8s  %8s\n", k + 1,
+                    targets[k].method, cut ? 41 : 44, cut ? 41 : 44, url, cut ? "..." : "",
+                    ts->requests, total,
+                    have ? format_time_us(hdr_value_at_percentile(h, 50)) : "-",
+                    have ? format_time_us(hdr_value_at_percentile(h, 99)) : "-",
+                    have ? format_time_us(hdr_max(h)) : "-");
+        }
+    }
+    if (json) fputc(']', out);
+    else if (target_count > TARGET_TEXT_ROWS) {
+        fprintf(out, "  ... %"PRIu64" more targets in --json\n", target_count - TARGET_TEXT_ROWS);
+    }
 }
 
 static void print_conn_line(const char *name, const char *noun, struct hdr_histogram *h) {

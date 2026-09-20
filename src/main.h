@@ -110,6 +110,11 @@ static int interval_tick(aeEventLoop *, long long, void *);
 static void interval_drain(bool, uint64_t);
 static void write_interval(FILE *, iv_record *);
 static int merge_intervals(int, char **);
+static void targets_init(lua_State *, uint64_t);
+static void next_targets(thread *, connection *);
+static target_stats *target_in_flight(connection *);
+static void targets_merge(thread *);
+static void print_targets(FILE *, bool);
 static void print_rate_report(const rate_report *, uint64_t, struct hdr_histogram *,
                               uint64_t, uint64_t);
 

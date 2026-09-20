@@ -66,6 +66,24 @@
 #define LIMITS_INTERVAL_MS 100
 #define SEND_WINDOW_US 100     // -R: sends due this soon go out now (see usec_to_next_send)
 #define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
+#define TARGET_SIGFIGS 2       // per-target histograms: 1% resolution, ~31 KB each
+#define TARGET_HIST_BUDGET (INT64_C(256) << 20)   // per-target histograms, all threads
+#define TARGET_TEXT_ROWS 50    // --latency: per-target rows in the text report
+
+// --targets: one request each, served by C round-robin.
+typedef struct {
+    char    *request;
+    size_t   length;
+    char    *method;
+    char    *url;
+} target;
+
+// Per thread and target; merged after the run.
+typedef struct {
+    uint64_t requests;
+    errors   errors;                  // connect stays 0: a connect has no target yet
+    struct hdr_histogram *latency;    // corrected, TARGET_SIGFIGS; NULL above TARGET_HIST_BUDGET
+} target_stats;
 
 typedef struct {
     pthread_t thread;
@@ -103,6 +121,8 @@ typedef struct {
     uint64_t iv_next;    // time_us() when the interval ends; UINT64_MAX: the last one
     uint64_t iv_complete, iv_bytes, iv_status[600];
     errors   iv_errors;
+    target_stats *tstats;   // --targets: one per target
+    uint64_t tnext;         // --targets: next position in the round-robin
 } thread;
 
 typedef struct {
@@ -143,6 +163,9 @@ typedef struct connection {
     uint64_t actual_latency_start;
     uint64_t corrected_start; // -R: where corrected latency starts for this batch
     uint64_t idle_since;      // -R: when the connection last became free to send
+    uint64_t tfirst;          // --targets: round-robin position of the batch in flight
+    char *tbuf;               // --targets with -p: the batch
+    size_t tcap;
     bool has_pending;
     bool delayed;
     bool caught_up;

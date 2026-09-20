@@ -158,6 +158,36 @@ lua_State *script_create(char *file, char *url, char **headers) {
     return L;
 }
 
+// --targets: copy wrk.targets (set by wrk.init) into C, then drop the Lua copy.
+uint64_t script_targets_fetch(lua_State *L, target **out) {
+    lua_getglobal(L, "wrk");
+    lua_getfield(L, -1, "targets");
+    uint64_t n = lua_istable(L, -1) ? lua_objlen(L, -1) : 0;
+    target *t = zcalloc((n ? n : 1) * sizeof(target));
+    for (uint64_t i = 0; i < n; i++) {
+        lua_rawgeti(L, -1, (int) i + 1);
+        const char *s;
+        size_t len;
+        lua_getfield(L, -1, "request");
+        s = lua_tolstring(L, -1, &len);
+        t[i].request = zmalloc(len + 1);
+        memcpy(t[i].request, s ? s : "", s ? len : 0);
+        t[i].length = s ? len : 0;
+        lua_getfield(L, -2, "method");
+        t[i].method = strdup(lua_tostring(L, -1) ? lua_tostring(L, -1) : "");
+        lua_getfield(L, -3, "url");
+        t[i].url = strdup(lua_tostring(L, -1) ? lua_tostring(L, -1) : "");
+        lua_pop(L, 4);
+    }
+    lua_pop(L, 1);
+    lua_pushnil(L);
+    lua_setfield(L, -2, "targets");
+    lua_pop(L, 1);
+    lua_gc(L, LUA_GCCOLLECT, 0);
+    *out = t;
+    return n;
+}
+
 bool script_resolve(lua_State *L, char *host, char *service) {
     lua_getglobal(L, "wrk");
 
@@ -389,14 +419,20 @@ static int verify_request(llhttp_t *parser) {
 }
 
 size_t script_verify_request(lua_State *L) {
+    char *request = NULL;
+    size_t len;
+    script_request(L, &request, &len);
+    return script_verify_buffer(request, len, NULL);
+}
+
+// Number of complete requests in request; prints where it fails to parse and exits.
+size_t script_verify_buffer(const char *request, size_t len, const char *what) {
     llhttp_settings_t settings;
     llhttp_t parser;
-    char *request = NULL;
-    size_t len, count = 0;
+    size_t count = 0;
 
     llhttp_settings_init(&settings);
     settings.on_message_complete = verify_request;
-    script_request(L, &request, &len);
     llhttp_init(&parser, HTTP_REQUEST, &settings);
     parser.data = &count;
 
@@ -407,7 +443,7 @@ size_t script_verify_request(lua_State *L) {
         const char *msg = err != HPE_OK ? llhttp_get_error_reason(&parser) : "incomplete request";
         int line = 1, column = 1;
 
-        for (char *c = request; c < request + parsed; c++) {
+        for (const char *c = request; c < request + parsed; c++) {
             column++;
             if (*c == '\n') {
                 column = 1;
@@ -415,7 +451,7 @@ size_t script_verify_request(lua_State *L) {
             }
         }
 
-        fprintf(stderr, "%s at %d:%d\n", msg, line, column);
+        fprintf(stderr, "%s%s%s at %d:%d\n", what ? what : "", what ? ": " : "", msg, line, column);
         exit(1);
     }
 
