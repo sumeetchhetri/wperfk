@@ -43,7 +43,9 @@ static struct config {
     bool     expect_status[600];
     bool     status_codes;
     tls_opts tls;
-    char    *resolve;
+    char    *resolve[MAX_RESOLVE];   // --resolve, repeatable
+    int      resolve_count;
+    bool     resolve_used[MAX_RESOLVE];
     char    *unix_socket;
     char    *prometheus;
     bool     no_keepalive;
@@ -61,13 +63,24 @@ static struct {
     pthread_mutex_t mutex;
 } statistics;
 
-static struct sock sock = {
+static struct sock plain_sock = {
     .connect  = sock_connect,
     .close    = sock_close,
     .read     = sock_read,
     .write    = sock_write,
     .readable = sock_readable
 };
+
+static struct sock tls_sock = {
+    .connect  = ssl_connect,
+    .close    = ssl_close,
+    .read     = ssl_read,
+    .write    = ssl_write,
+    .readable = ssl_readable
+};
+
+// A connection speaks TLS when it has an SSL (its origin is https).
+#define SOCK(c) ((c)->ssl ? &tls_sock : &plain_sock)
 
 static llhttp_settings_t parser_settings = {
     .on_message_begin    = response_begin,
@@ -91,6 +104,9 @@ static char    *run_url         = NULL;
 static target  *targets         = NULL;   // --targets, loaded once (thread 0's Lua)
 static uint64_t target_count    = 0;
 static uint64_t target_hists    = 0;      // targets [0, target_hists) have latency histograms
+static target_origin *origins   = NULL;   // --targets: one per scheme, host and port
+static uint32_t origin_count    = 0;
+static uint32_t *conn_origin    = NULL;   // connection run_index -> origin
 
 // --interval-out: each worker hands every finished interval (counter deltas and
 // its own histograms, swapped out) to this queue; the main thread merges the
@@ -168,6 +184,7 @@ static void usage() {
            "        --cert/--key  <F>  Client certificate and key (mTLS, PEM)   \n"
            "        --sni         <S>  TLS server name (default: URL host)      \n"
            "        --resolve <H:P:A>  Connect to address A for host H port P   \n"
+           "                           (repeatable)                             \n"
            "        --unix-socket <P>  Connect to a Unix socket; the URL still   \n"
            "                           sets Host, path and scheme               \n"
            "        --prometheus <[H:]P> Serve live metrics for Prometheus      \n"
@@ -224,18 +241,21 @@ int main(int argc, char **argv) {
             ERR_print_errors_fp(stderr);
             exit(1);
         }
-        sock.connect  = ssl_connect;
-        sock.close    = ssl_close;
-        sock.read     = ssl_read;
-        sock.write    = ssl_write;
-        sock.readable = ssl_readable;
     }
 	
     cfg.host = cfg.tls.sni ? (char *) cfg.tls.sni : host;
 
     char *connect_host = host, *connect_service = service;
-    if (cfg.resolve && apply_resolve(cfg.resolve, host, service, schema, &connect_host, &connect_service)) {
-        exit(1);
+    for (int r = 0; r < cfg.resolve_count; r++) {   // the first spec for this host and port wins
+        char *h = NULL, *sv = NULL;
+        int m = resolve_match(cfg.resolve[r], host, service, schema, &h, &sv);
+        if (m < 0) exit(1);
+        if (m && connect_host == host) { connect_host = h; connect_service = sv; }
+        cfg.resolve_used[r] |= m > 0;
+        if (!m && !cfg.targets) {
+            fprintf(stderr, "warning: --resolve %s ignored, target is %s:%s\n", cfg.resolve[r], host,
+                    isdigit((unsigned char) service[0]) ? service : (!strncmp(schema, "https", 5) ? "443" : "80"));
+        }
     }
 	
 #ifdef SIGPIPE
@@ -312,7 +332,7 @@ int main(int argc, char **argv) {
         script_init(L, t, argc - optind, &argv[optind]);
 
         if (i == 0) {
-            if (cfg.source_count && !have_source_for(t->addr->ai_family)) {
+            if (cfg.source_count && !cfg.targets && !have_source_for(t->addr->ai_family)) {
                 fprintf(stderr, "--source-ip: no %s address for %s\n",
                         t->addr->ai_family == AF_INET6 ? "IPv6" : "IPv4", connect_host);
                 exit(1);
@@ -322,7 +342,7 @@ int main(int argc, char **argv) {
             cfg.dynamic  = !cfg.targets && !script_is_static(t->L);
             cfg.pipeline = per_call;
             if (cfg.targets) {
-                targets_init(t->L, pipeline);
+                targets_init(t, pipeline, connect_host);
             } else if (cfg.dynamic && pipeline > 1) {
                 if (per_call == 1) {        // request() returns one: batch -p of them
                     cfg.batch    = pipeline;
@@ -380,6 +400,13 @@ int main(int argc, char **argv) {
     }
     printf("  %"PRIu64" threads and %"PRIu64" connections\n",
             cfg.threads, cfg.connections);
+    if (origin_count > 1) {
+        printf("  %u origins:", origin_count);
+        for (uint32_t o = 0; o < origin_count; o++) {
+            printf("%s %s (%"PRIu64" conns)", o ? "," : "", origins[o].name, origins[o].connections);
+        }
+        printf("\n");
+    }
     if (cfg.stages.count) {
         printf("  Mode: %d stages, %s up to %.0f%s\n", cfg.stages.count,
                cfg.stages.conns ? "closed loop," : "open loop (latency corrected for coordinated omission),",
@@ -588,7 +615,7 @@ static int stop_thread(aeEventLoop *loop, long long id, void *data) {
 static void close_connection(thread *thread, connection *c) {
     if (c->fd >= 0) {
         aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
-        sock.close(c);
+        SOCK(c)->close(c);
         wpk_close(c->fd);
     }
     c->fd          = -1;
@@ -647,6 +674,7 @@ void *thread_main(void *arg) {
     }
     if (target_count) {
         thread->tstats = zcalloc(target_count * sizeof(target_stats));
+        thread->tnext  = zcalloc(origin_count * sizeof(uint64_t));
         for (uint64_t k = 0; k < target_hists; k++) {
             hdr_init(1, MAX_LATENCY, TARGET_SIGFIGS, &thread->tstats[k].latency);
         }
@@ -658,14 +686,22 @@ void *thread_main(void *arg) {
 
     for (uint64_t i = 0; i < thread->connections; i++, c++) {
         c->thread     = thread;
-        c->ssl        = cfg.ctx ? SSL_new(cfg.ctx) : NULL;
+        c->run_index  = i * cfg.threads + thread->index;   // interleaved: ramps spread over threads
+        bool tls      = cfg.ctx != NULL;
+        if (origins) {   // --targets: this connection serves one origin
+            target_origin *o = &origins[conn_origin[c->run_index]];
+            c->origin = conn_origin[c->run_index];
+            c->addr   = o->addr;
+            c->sni    = o->primary ? NULL : o->host;
+            tls       = o->tls;
+        }
+        c->ssl        = tls ? SSL_new(cfg.ctx) : NULL;
         c->request    = request;
         c->length     = length;
         c->throughput = throughput;
         c->catch_up_throughput = throughput * 2;
         c->complete   = 0;
         c->caught_up  = true;
-        c->run_index  = i * cfg.threads + thread->index;   // interleaved: ramps spread over threads
         c->active     = !cfg.stages.conns;
         c->fd         = -1;
         // Rate mode: stagger connects 5 msec apart within thread (wrk2); with --stages
@@ -730,7 +766,7 @@ void *thread_main(void *arg) {
 }
 
 static int connect_socket(thread *thread, connection *c) {
-    struct addrinfo *addr = thread->addr;
+    struct addrinfo *addr = c->addr ? c->addr : thread->addr;
     struct aeEventLoop *loop = thread->loop;
     int fd, flags;
 
@@ -1018,24 +1054,26 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
     return AE_NOMORE;
 }
 
-// --targets: the next cfg.batch targets of this thread's round-robin, written as one batch.
+// --targets: the next cfg.batch targets of this thread's round-robin over the
+// connection's origin, written as one batch.
 static void next_targets(thread *t, connection *c) {
-    c->tfirst = t->tnext;
-    t->tnext  = (t->tnext + cfg.batch) % target_count;
+    target_origin *o = &origins[c->origin];
+    c->tfirst = t->tnext[c->origin];
+    t->tnext[c->origin] = (c->tfirst + cfg.batch) % o->count;
     if (cfg.batch == 1) {   // no copy: write the shared request directly
-        c->request = targets[c->tfirst].request;
-        c->length  = targets[c->tfirst].length;
+        c->request = targets[o->list[c->tfirst]].request;
+        c->length  = targets[o->list[c->tfirst]].length;
         return;
     }
     size_t total = 0;
-    for (uint64_t i = 0; i < cfg.batch; i++) total += targets[(c->tfirst + i) % target_count].length;
+    for (uint64_t i = 0; i < cfg.batch; i++) total += targets[o->list[(c->tfirst + i) % o->count]].length;
     if (total > c->tcap) {
         c->tbuf = zrealloc(c->tbuf, total);
         c->tcap = total;
     }
     char *p = c->tbuf;
     for (uint64_t i = 0; i < cfg.batch; i++) {
-        target *g = &targets[(c->tfirst + i) % target_count];
+        target *g = &targets[o->list[(c->tfirst + i) % o->count]];
         memcpy(p, g->request, g->length);
         p += g->length;
     }
@@ -1044,10 +1082,12 @@ static void next_targets(thread *t, connection *c) {
 }
 
 // The target whose response is next on this connection: responses arrive in
-// request order, so it is the batch's first plus the responses already in.
+// request order, so it is the batch's first plus the responses already in
+// (a FIFO of consecutive positions in the origin's round-robin).
 static target_stats *target_in_flight(connection *c) {
     if (!target_count || !c->has_pending || !c->pending || c->pending > cfg.pipeline) return NULL;
-    return &c->thread->tstats[(c->tfirst + cfg.pipeline - c->pending) % target_count];
+    target_origin *o = &origins[c->origin];
+    return &c->thread->tstats[o->list[(c->tfirst + cfg.pipeline - c->pending) % o->count]];
 }
 
 static int response_begin(llhttp_t *parser) {
@@ -1210,13 +1250,13 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
         hdr_record_value(thread->connect_histogram, c->tcp_at - c->latest_connect);
     }
 
-    switch (sock.connect(c, cfg.host)) {
+    switch (SOCK(c)->connect(c, c->sni ? c->sni : cfg.host)) {
         case OK:    break;
         case ERROR: goto error;
         case RETRY: return;
     }
     uint64_t now = time_us();
-    if (cfg.ctx) hdr_record_value(thread->tls_histogram, now - c->tcp_at);
+    if (c->ssl) hdr_record_value(thread->tls_histogram, now - c->tcp_at);
     c->connected  = true;
     c->idle_since = now;
 
@@ -1298,7 +1338,7 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
         c->pending = cfg.pipeline;
     }
 
-    switch (sock.write(c, buf, len, &n)) {
+    switch (SOCK(c)->write(c, buf, len, &n)) {
         case OK:    break;
         case ERROR: goto error;
         case RETRY: return;
@@ -1325,7 +1365,7 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
     size_t n;
 
     do {
-        switch (sock.read(c, &n)) {
+        switch (SOCK(c)->read(c, &n)) {
             case OK:    break;
             case ERROR: goto error;
             case RETRY: return;
@@ -1348,7 +1388,7 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
         }
         if (llhttp_execute(&c->parser, c->buf, n) != HPE_OK) goto error;
         c->thread->bytes += n;
-    } while (n == RECVBUF && sock.readable(c) > 0);
+    } while (n == RECVBUF && SOCK(c)->readable(c) > 0);
 
     return;
 
@@ -1565,7 +1605,11 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
                 cfg->tls.sni = optarg;
                 break;
             case OPT_RESOLVE:
-                cfg->resolve = optarg;
+                if (cfg->resolve_count == MAX_RESOLVE) {
+                    fprintf(stderr, "--resolve: at most %d\n", MAX_RESOLVE);
+                    return -1;
+                }
+                cfg->resolve[cfg->resolve_count++] = optarg;
                 break;
             case OPT_UNIX:
                 cfg->unix_socket = optarg;
@@ -1908,8 +1952,151 @@ static void print_stages(FILE *out, bool json, uint64_t runtime_us) {
 }
 
 // --targets: copy the targets from thread 0's Lua state and check that each is one request.
-static void targets_init(lua_State *L, uint64_t pipeline) {
-    target_count = script_targets_fetch(L, &targets);
+// Targets grouped by origin, in order of first appearance. Returns the number of origins.
+static uint32_t group_origins(target *t, uint64_t n, target_origin **out) {
+    target_origin *o = zcalloc((n ? n : 1) * sizeof(target_origin));
+    uint32_t count = 0;
+    for (uint64_t k = 0; k < n; k++) {
+        uint32_t j = 0;
+        while (j < count && strcmp(o[j].name, t[k].origin_name)) j++;
+        if (j == count) {
+            o[j] = (target_origin) { .name = t[k].origin_name, .host = t[k].host, .port = t[k].port,
+                                     .tls = t[k].tls, .primary = t[k].primary,
+                                     .list = zmalloc(n * sizeof(uint64_t)) };
+            count++;
+        }
+        t[k].origin = j;
+        o[j].list[o[j].count++] = k;
+    }
+    *out = o;
+    return count;
+}
+
+// Connections per origin, proportional to its number of targets (largest
+// remainder), at least one each. -1: fewer connections than origins.
+static int split_connections(const uint64_t *weight, uint32_t n, uint64_t total, uint64_t *out) {
+    if (total < n) return -1;
+    uint64_t sum = 0, given = 0;
+    for (uint32_t o = 0; o < n; o++) sum += weight[o];
+    for (uint32_t o = 0; o < n; o++) {
+        out[o] = (uint64_t) ((double) total * weight[o] / sum);
+        given += out[o];
+    }
+    while (given < total) {   // the rest to the largest remainders
+        uint32_t best = 0;
+        double best_r = -1;
+        for (uint32_t o = 0; o < n; o++) {
+            double r = (double) total * weight[o] / sum - out[o];
+            if (r > best_r) { best = o; best_r = r; }
+        }
+        out[best]++;
+        given++;
+    }
+    for (uint32_t o = 0; o < n; o++) {   // none without a connection: take from the largest
+        if (out[o]) continue;
+        uint32_t big = 0;
+        for (uint32_t j = 1; j < n; j++) if (out[j] > out[big]) big = j;
+        out[big]--;
+        out[o] = 1;
+    }
+    return 0;
+}
+
+// Connection run_index -> origin, interleaved (smooth weighted round-robin): each
+// thread, and each prefix of a --stages connection ramp, gets a proportional mix.
+static void interleave_origins(const uint64_t *conns, uint32_t n, uint64_t total, uint32_t *out) {
+    int64_t *cur = zcalloc(n * sizeof(int64_t));
+    for (uint64_t r = 0; r < total; r++) {
+        uint32_t best = 0;
+        for (uint32_t o = 0; o < n; o++) {
+            cur[o] += (int64_t) conns[o];
+            if (cur[o] > cur[best]) best = o;
+        }
+        cur[best] -= (int64_t) total;
+        out[r] = best;
+    }
+    zfree(cur);
+}
+
+// First address of host:service that accepts a connection (as wrk.resolve picks).
+static struct addrinfo *resolve_origin(const char *host, const char *service) {
+    struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res, *a, *found = NULL;
+    int rc = getaddrinfo(host, service, &hints, &res);
+    if (rc) {
+        fprintf(stderr, "unable to resolve %s:%s %s\n", host, service, gai_strerror(rc));
+        return NULL;
+    }
+    for (a = res; a && !found; a = a->ai_next) {
+        int fd = wpk_socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (fd == -1) continue;
+        if (wpk_connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
+            found = zcalloc(sizeof(*found));
+            *found = *a;
+            found->ai_next = NULL;
+            found->ai_canonname = NULL;
+            found->ai_addr = zmalloc(a->ai_addrlen);
+            memcpy(found->ai_addr, a->ai_addr, a->ai_addrlen);
+        }
+        wpk_close(fd);
+    }
+    freeaddrinfo(res);
+    if (!found) fprintf(stderr, "unable to connect to %s:%s\n", host, service);
+    return found;
+}
+
+// Origins: connections, addresses (with --resolve), TLS.
+static void origins_init(thread *t, char *connect_host) {
+    origin_count = group_origins(targets, target_count, &origins);
+    uint64_t total = cfg.threads * (cfg.connections / cfg.threads);
+    uint64_t *weight = zcalloc(origin_count * sizeof(uint64_t)), *conns = zcalloc(origin_count * sizeof(uint64_t));
+    for (uint32_t o = 0; o < origin_count; o++) weight[o] = origins[o].count;
+    if (cfg.unix_socket && origin_count > 1) {
+        fprintf(stderr, "--unix-socket: the targets are on %u origins, it serves one\n", origin_count);
+        exit(1);
+    }
+    if (split_connections(weight, origin_count, total, conns)) {
+        fprintf(stderr, "the targets are on %u origins: use at least -c %u (one connection per origin)\n",
+                origin_count, origin_count);
+        exit(1);
+    }
+    conn_origin = zmalloc(total * sizeof(uint32_t));
+    interleave_origins(conns, origin_count, total, conn_origin);
+
+    for (uint32_t i = 0; i < origin_count; i++) {
+        target_origin *o = &origins[i];
+        o->connections = conns[i];
+        if (o->tls && !cfg.ctx && !(cfg.ctx = ssl_init(&cfg.tls))) {
+            fprintf(stderr, "unable to initialize SSL\n");
+            ERR_print_errors_fp(stderr);
+            exit(1);
+        }
+        char *chost = o->host, *cservice = o->port;
+        if (!o->primary && !cfg.unix_socket) {   // the URL's origin is resolved already (thread->addr)
+            for (int r = 0; r < cfg.resolve_count; r++) {
+                char *h = NULL, *sv = NULL;
+                if (resolve_match(cfg.resolve[r], o->host, o->port, o->tls ? "https" : "http", &h, &sv) > 0) {
+                    if (chost == o->host) { chost = h; cservice = sv; }
+                    cfg.resolve_used[r] = true;
+                }
+            }
+            if (!(o->addr = resolve_origin(chost, cservice))) exit(1);
+        }
+        struct addrinfo *a = o->addr ? o->addr : t->addr;
+        if (cfg.source_count && !have_source_for(a->ai_family)) {
+            fprintf(stderr, "--source-ip: no %s address for %s\n",
+                    a->ai_family == AF_INET6 ? "IPv6" : "IPv4", o->addr ? chost : connect_host);
+            exit(1);
+        }
+    }
+    for (int r = 0; r < cfg.resolve_count; r++) {
+        if (!cfg.resolve_used[r]) fprintf(stderr, "warning: --resolve %s ignored, no target is on that host and port\n", cfg.resolve[r]);
+    }
+    zfree(weight);
+    zfree(conns);
+}
+
+static void targets_init(thread *t, uint64_t pipeline, char *connect_host) {
+    target_count = script_targets_fetch(t->L, &targets);
     for (uint64_t k = 0; k < target_count; k++) {
         char what[48];
         snprintf(what, sizeof(what), "target %"PRIu64" (%s)", k + 1, targets[k].method);
@@ -1921,6 +2108,7 @@ static void targets_init(lua_State *L, uint64_t pipeline) {
     }
     cfg.pipeline = cfg.batch = MAX(pipeline, 1);   // -p N: N consecutive targets per batch
     script_targets(NULL);   // the other threads need not parse the file again
+    origins_init(t, connect_host);
 
     // Per-target latency only where it is reported, within a memory budget.
     if (cfg.json || cfg.latency) {
@@ -1956,7 +2144,7 @@ static void targets_merge(thread *threads) {
 // Per-target results (after targets_merge): JSON array, or a table for --latency.
 static void print_targets(FILE *out, bool json) {
     target_stats *all = target_count && all_threads ? all_threads[0].tstats : NULL;
-    if (json && !all) { fprintf(out, ",\"targets\":null"); return; }
+    if (json && !all) { fprintf(out, ",\"targets\":null,\"origins\":null"); return; }
     if (!all) return;
     if (json) {
         fprintf(out, ",\"targets\":[");
@@ -1992,8 +2180,15 @@ static void print_targets(FILE *out, bool json) {
                     have ? format_time_us(hdr_max(h)) : "-");
         }
     }
-    if (json) fputc(']', out);
-    else if (target_count > TARGET_TEXT_ROWS) {
+    if (json) {
+        fprintf(out, "],\"origins\":[");
+        for (uint32_t o = 0; o < origin_count; o++) {
+            fprintf(out, "%s{\"origin\":", o ? "," : "");
+            json_string(out, origins[o].name);
+            fprintf(out, ",\"targets\":%"PRIu64",\"connections\":%"PRIu64"}", origins[o].count, origins[o].connections);
+        }
+        fputc(']', out);
+    } else if (target_count > TARGET_TEXT_ROWS) {
         fprintf(out, "  ... %"PRIu64" more targets in --json\n", target_count - TARGET_TEXT_ROWS);
     }
 }
@@ -2151,8 +2346,9 @@ static char *targets_first_url(const char *path) {
     return found;
 }
 
-// curl-style HOST:PORT:ADDR. Returns 1 on a malformed spec.
-static int apply_resolve(char *spec, char *host, char *service, char *schema,
+// curl-style HOST:PORT:ADDR, for host and service? -1: malformed, 0: another host or port,
+// 1: *chost and *cservice set to ADDR and PORT.
+static int resolve_match(char *spec, char *host, char *service, char *schema,
                          char **chost, char **cservice) {
     char *s = strdup(spec);
     char *port = strchr(s, ':');
@@ -2160,7 +2356,7 @@ static int apply_resolve(char *spec, char *host, char *service, char *schema,
     if (!port || !addr || !addr[1]) {
         fprintf(stderr, "invalid --resolve %s (expected HOST:PORT:ADDRESS)\n", spec);
         free(s);
-        return 1;
+        return -1;
     }
     *port++ = '\0';
     *addr++ = '\0';
@@ -2172,13 +2368,12 @@ static int apply_resolve(char *spec, char *host, char *service, char *schema,
     const char *want = isdigit((unsigned char) service[0]) ? service
                      : (!strncmp(schema, "https", 5) ? "443" : "80");
     if (strcasecmp(s, host) || strcmp(port, want)) {
-        fprintf(stderr, "warning: --resolve %s ignored, target is %s:%s\n", spec, host, want);
         free(s);
         return 0;
     }
     *chost    = addr;
     *cservice = port;
-    return 0;
+    return 1;
 }
 
 static void sleep_ms(int ms) {

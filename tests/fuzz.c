@@ -77,7 +77,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (part[1]) scan_time(part[1], &n);
     if (part[2]) scan_metric(part[2], &n);
     if (part[3]) parse_expect_status(part[3], allowed);
-    if (part[4]) apply_resolve(part[4], "api.test", "8080", "http", &h, &svc);
+    if (part[4]) resolve_match(part[4], "api.test", "8080", "http", &h, &svc);
     stage_plan plan;
     if (part[5] && !stages_parse(&plan, part[5])) {   // and the schedule maths on what parsed
         double total = stages_scheduled(&plan, plan.total_us);

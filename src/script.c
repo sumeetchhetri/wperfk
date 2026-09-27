@@ -177,7 +177,22 @@ uint64_t script_targets_fetch(lua_State *L, target **out) {
         t[i].method = strdup(lua_tostring(L, -1) ? lua_tostring(L, -1) : "");
         lua_getfield(L, -3, "url");
         t[i].url = strdup(lua_tostring(L, -1) ? lua_tostring(L, -1) : "");
-        lua_pop(L, 4);
+        lua_pop(L, 3);
+        const char *f[] = { "origin", "host", "port", "scheme" };
+        char *v[4];
+        for (int j = 0; j < 4; j++) {
+            lua_getfield(L, -1, f[j]);
+            v[j] = strdup(lua_tostring(L, -1) ? lua_tostring(L, -1) : "");
+            lua_pop(L, 1);
+        }
+        t[i].origin_name = v[0];
+        t[i].host        = v[1];
+        t[i].port        = v[2];
+        t[i].tls         = !strcmp(v[3], "https");
+        free(v[3]);
+        lua_getfield(L, -1, "primary");
+        t[i].primary = lua_toboolean(L, -1);
+        lua_pop(L, 2);
     }
     lua_pop(L, 1);
     lua_pushnil(L);

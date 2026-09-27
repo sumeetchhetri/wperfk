@@ -76,15 +76,16 @@ static void test_expect_status(void) {
 
 static void test_resolve(void) {
     char *h = NULL, *s = NULL;
-    CHECK(!apply_resolve("api.test:80:10.0.0.1", "api.test", "http", "http", &h, &s) &&
+    CHECK(resolve_match("api.test:80:10.0.0.1", "api.test", "http", "http", &h, &s) == 1 &&
           h && !strcmp(h, "10.0.0.1") && !strcmp(s, "80"));
     h = s = NULL;
-    CHECK(!apply_resolve("api.test:8443:[::1]", "API.test", "8443", "https", &h, &s) &&
+    CHECK(resolve_match("api.test:8443:[::1]", "API.test", "8443", "https", &h, &s) == 1 &&
           h && !strcmp(h, "::1") && !strcmp(s, "8443"));
     h = s = NULL;
-    CHECK(!apply_resolve("other:80:10.0.0.1", "api.test", "http", "http", &h, &s) && !h);  // ignored
-    CHECK(apply_resolve("api.test:80", "api.test", "http", "http", &h, &s));
-    CHECK(apply_resolve("api.test:80:", "api.test", "http", "http", &h, &s));
+    CHECK(resolve_match("other:80:10.0.0.1", "api.test", "http", "http", &h, &s) == 0 && !h);  // another host
+    CHECK(resolve_match("api.test:443:10.0.0.1", "api.test", "http", "http", &h, &s) == 0 && !h);
+    CHECK(resolve_match("api.test:80", "api.test", "http", "http", &h, &s) < 0);
+    CHECK(resolve_match("api.test:80:", "api.test", "http", "http", &h, &s) < 0);
 }
 
 static struct hdr_histogram *hist(const int64_t *values, size_t n) {
@@ -266,7 +267,8 @@ static void test_targets(const char *dir) {
           strstr(first, "X-Default: d"));
     CHECK(!load_targets(dir, "t2", "GET http://api.test:8080\n", &n, first, sizeof(first)) &&
           n == 1 && !strncmp(first, "GET / HTTP/1.1", 14));
-    CHECK(load_targets(dir, "t3", "GET http://other:8080/\n", &n, first, sizeof(first)));      // origin
+    CHECK(!load_targets(dir, "t3", "GET http://other:8080/\n", &n, first, sizeof(first)) &&     // another origin:
+          n == 1 && strstr(first, "Host: other:8080\r\n"));                                         // its own Host
     CHECK(load_targets(dir, "t4", "get http://api.test:8080/\n", &n, first, sizeof(first)));   // method
     CHECK(load_targets(dir, "t5", "GET ftp://api.test:8080/\n", &n, first, sizeof(first)));
     CHECK(load_targets(dir, "t6", "# only comments\n\n", &n, first, sizeof(first)));
@@ -279,9 +281,10 @@ static void test_targets(const char *dir) {
         " \"headers\":[{\"name\":\":authority\",\"value\":\"x\"},{\"name\":\"Content-Length\",\"value\":\"9\"},"
         "             {\"name\":\"X-H\",\"value\":\"v\"}],"
         " \"postData\":{\"mimeType\":\"text/plain\",\"text\":\"body\"}}},"
-        "{\"request\":{\"method\":\"GET\",\"url\":\"https://cdn.test/skip.js\"}}]}}";
+        "{\"request\":{\"method\":\"GET\",\"url\":\"https://cdn.test/app.js\"}},"
+        "{\"request\":{\"method\":\"GET\",\"url\":\"wss://cdn.test/skip\"}}]}}";
     CHECK(!load_targets(dir, "h1.har", har, &n, first, sizeof(first)));
-    CHECK(n == 1 && !strncmp(first, "POST /p%C3%A9?q=1 HTTP/1.1\r\n", 28) && strstr(first, "X-H: v") &&
+    CHECK(n == 2 && !strncmp(first, "POST /p%C3%A9?q=1 HTTP/1.1\r\n", 28) && strstr(first, "X-H: v") &&
           strstr(first, "Content-Length: 4") && !strstr(first, ":authority") && strstr(first, "\r\n\r\nbody"));
     CHECK(load_targets(dir, "h2.har", "{\"log\":{}}", &n, first, sizeof(first)));
     CHECK(load_targets(dir, "h3.har", "{\"log\":{\"entries\":[", &n, first, sizeof(first)));
@@ -564,31 +567,35 @@ static void test_stages(void) {
 // --targets: batches of consecutive targets, and which target each response belongs to.
 static void test_target_batches(void) {
     target t[3] = { { "A", 1, "GET", "u1" }, { "BB", 2, "GET", "u2" }, { "CCC", 3, "POST", "u3" } };
+    for (int i = 0; i < 3; i++) t[i].origin_name = "http://a:80";
     target_stats ts[3];
     thread th;
     connection c;
+    uint64_t tnext = 0;
     memset(ts, 0, sizeof(ts));
     memset(&th, 0, sizeof(th));
     memset(&c, 0, sizeof(c));
     th.tstats = ts;
+    th.tnext  = &tnext;
     c.thread  = &th;
     targets = t;
     target_count = 3;
+    CHECK(group_origins(t, 3, &origins) == 1 && origins[0].count == 3);
 
     cfg.batch = cfg.pipeline = 1;
     next_targets(&th, &c);
-    CHECK(c.request == t[0].request && c.length == 1 && th.tnext == 1);
+    CHECK(c.request == t[0].request && c.length == 1 && tnext == 1);
     c.has_pending = true;
     c.pending = 1;
     CHECK(target_in_flight(&c) == &ts[0]);
     next_targets(&th, &c);
     next_targets(&th, &c);
-    CHECK(c.request == t[2].request && th.tnext == 0);
+    CHECK(c.request == t[2].request && tnext == 0);
 
     cfg.batch = cfg.pipeline = 4;   // wraps: C A B C
-    th.tnext = 2;
+    tnext = 2;
     next_targets(&th, &c);
-    CHECK(c.length == 9 && !memcmp(c.request, "CCCABBCCC", 9) && th.tnext == 0);
+    CHECK(c.length == 9 && !memcmp(c.request, "CCCABBCCC", 9) && tnext == 0);
     c.pending = 4;
     CHECK(target_in_flight(&c) == &ts[2]);
     c.pending = 3;
@@ -598,9 +605,55 @@ static void test_target_batches(void) {
     c.has_pending = false;
     CHECK(target_in_flight(&c) == NULL);   // nothing in flight: not attributable
     zfree(c.tbuf);
+
+    // two origins: a connection cycles through its own origin's targets only
+    t[1].origin_name = "https://b:443";
+    CHECK(group_origins(t, 3, &origins) == 2 && origins[0].count == 2 && origins[1].count == 1 &&
+          origins[0].list[1] == 2 && t[2].origin == 0 && t[1].origin == 1);
+    cfg.batch = cfg.pipeline = 1;
+    uint64_t next2[2] = { 0, 0 };
+    th.tnext = next2;
+    c.origin = 0;
+    next_targets(&th, &c);
+    CHECK(c.request == t[0].request);
+    next_targets(&th, &c);
+    CHECK(c.request == t[2].request);
+    c.pending = 1;
+    c.has_pending = true;
+    CHECK(target_in_flight(&c) == &ts[2]);
+    c.origin = 1;
+    next_targets(&th, &c);
+    CHECK(c.request == t[1].request && target_in_flight(&c) == &ts[1] && next2[0] == 0 && next2[1] == 0);
+    c.origin = 0;
+    origins = NULL;
     targets = NULL;
     target_count = 0;
     cfg.batch = cfg.pipeline = 0;
+}
+
+// Connections per origin: proportional to targets, at least one each, interleaved.
+static void test_origin_split(void) {
+    uint64_t out[4];
+    uint64_t w1[] = { 10, 1 };
+    CHECK(!split_connections(w1, 2, 11, out) && out[0] == 10 && out[1] == 1);
+    CHECK(!split_connections(w1, 2, 2, out) && out[0] == 1 && out[1] == 1);
+    CHECK(!split_connections(w1, 2, 4, out) && out[0] == 3 && out[1] == 1);
+    CHECK(split_connections(w1, 2, 1, out) < 0);
+    uint64_t w2[] = { 1, 1, 1 };
+    CHECK(!split_connections(w2, 3, 10, out) && out[0] + out[1] + out[2] == 10 &&
+          out[0] >= 3 && out[1] >= 3 && out[2] >= 3);
+    uint64_t w3[] = { 100, 1, 1, 1 };
+    CHECK(!split_connections(w3, 4, 5, out) && out[0] == 2 && out[1] == 1 && out[2] == 1 && out[3] == 1);
+
+    uint64_t conns[] = { 4, 2 };
+    uint32_t seq[6], n[2] = { 0, 0 };
+    interleave_origins(conns, 2, 6, seq);
+    for (int i = 0; i < 6; i++) n[seq[i]]++;
+    CHECK(n[0] == 4 && n[1] == 2);
+    CHECK(seq[0] != seq[1] || seq[1] != seq[2]);   // interleaved, not blocks
+    // with 2 threads (run_index = i*2 + t) each thread gets both origins
+    CHECK((seq[0] | seq[2] | seq[4]) == 1 && !(seq[0] & seq[2] & seq[4]));
+    CHECK((seq[1] | seq[3] | seq[5]) == 1 && !(seq[1] & seq[3] & seq[5]));
 }
 
 int main(int argc, char **argv) {
@@ -621,6 +674,7 @@ int main(int argc, char **argv) {
     test_timer_precision();
     test_targets(dir);
     test_target_batches();
+    test_origin_split();
     printf("%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }

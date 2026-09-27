@@ -24,6 +24,8 @@ class H(http.server.BaseHTTPRequestHandler):
             with lock:
                 k=self.command+' '+self.path
                 hits[k]=hits.get(k,0)+1
+                k='Host '+str(self.headers.get('Host'))   # multi-origin tests: each origin's own Host
+                hits[k]=hits.get(k,0)+1
         # response framings (parser tests)
         if self.path=='/chunked':
             self.send_response(200); self.send_header('Transfer-Encoding','chunked'); self.end_headers()

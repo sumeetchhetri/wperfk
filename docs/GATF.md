@@ -29,7 +29,7 @@ Rule of thumb: a feature that needs the request loop (sockets, timing, protocol)
 | `filePath` (Lua) | `-s file.lua` | wrk-compatible Lua API |
 | `extras` | passed through | E.g. `--warmup 5s`, `--no-keepalive`, `--source-ip`, `-p 8` |
 | request body / method / headers | `--body` / `--body-file`, `-m`, `-H` | No Lua needed |
-| several requests | `--targets FILE` | vegeta format or `.har` (one origin per file until P21) |
+| several requests | `--targets FILE` | vegeta format or `.har`; any number of origins since P21 |
 
 Always add `--json`. The JSON goes to stdout; the human report moves to stderr.
 
@@ -92,7 +92,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 | P18 ✅ | `--stages` | Δ168 stage plans in one continuous run: no gaps, and no schedule reset between stages | `--stages 30s:100,2m:5000,0s:8000,1m:8000,30s:0`: each stage ramps linearly from the previous target (0 first) over its duration; `0s` = step; `c` suffix = connections (closed loop). Replaces `-R`/`-d`, no `--warmup`. `--json` `stages[]`: `duration_s, from, to, unit, requests, achieved_pct, latency{…}` |
 | P19 ✅ | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr), `--interval T` (default 1s, ≥ 100ms): one JSON line per interval, written as it ends: `interval` (index from the run origin, after `--warmup`), `start_us`, `end_us`, `nodes`, `stage` (or `null`), `requests`, `bytes`, `errors{…}`, `status_codes{…}`, `latency{min…p99_999, hist{lowest, highest, sigfigs, count, counts[[index, count]…]}}`, and in rate mode `latency_uncorrected` in the same shape. `wperfk merge --intervals a.jsonl b.jsonl` adds lines with the same index (same format, `nodes` = lines merged) |
 | P20 ✅ | Per-target stats | Per-endpoint SLOs (Δ169 "per endpoint") and reports | `--json` `targets[]` (`null` without `--targets`), in file order: `method`, `url`, `requests`, `errors.{total, read, write, timeout, status, mismatch}`, `latency.{…}` (same keys as `latency`, CO-corrected with `-R`, 1% resolution; `null` for targets past a 256 MB histogram cap). Not in `--hist-out`/`merge` |
-| P21 | Several origins per targets file | Flows that touch API, auth and CDN hosts | One connection pool per origin |
+| P21 ✅ | Several origins per targets file | Flows that touch API, auth and CDN hosts | No new flag: a targets file may mix origins (http and https). Each connection serves one origin; connections are split by targets per origin (≥ 1 each, so `-c` ≥ origins). `--resolve` is repeatable (one per host:port). `--json` `origins[{origin, targets, connections}]` (`null` without `--targets`). `--unix-socket` allows one origin |
 | P22 | HTTP/2 (h2, h2c) | APIs behind ALB, Envoy or a CDN; gRPC load (see 4.8) | `--http2` / `--h2c`; `-p` becomes max concurrent streams |
 | P23 | HTTP/3 | CDN / edge endpoints | `--http3` |
 
@@ -135,7 +135,7 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 - Show `latency` and `latency_uncorrected` side by side in rate mode: the gap between them is what coordinated omission would have hidden.
 
 ### 4.7 Data feeders and matrices (G8, Δ173–175)
-- GATF expands the data into requests and writes a `--targets` file: vegeta format, one block per request, with `@file` bodies. wperfk sends the targets round-robin per connection.
+- GATF expands the data into requests and writes a `--targets` file: vegeta format, one block per request, with `@file` bodies. wperfk sends the targets round-robin per thread. Since P21 one file may span origins (API, auth, CDN): each connection serves one origin, and connections are split by the number of targets per origin, so to weight an origin, give it more targets (repeat blocks). Pass `--resolve host:port:addr` once per host that needs it.
 - For per-virtual-user state (a token per user), generate a Lua script with the data embedded, or one targets file per worker. wperfk will not get a shared feeder.
 - Secrets: write them only into the per-run temp file, and redact them in anything GATF stores. wperfk never echoes request bodies.
 

@@ -49,7 +49,9 @@ function wrk.init(args)
       local reqs, meta = wrk.load_targets(wrk.targets_file)
       wrk.targets = {}
       for i, r in ipairs(reqs) do
-         wrk.targets[i] = { request = r, method = meta[i].method, url = meta[i].url }
+         local m = meta[i]
+         wrk.targets[i] = { request = r, method = m.method, url = m.url, origin = m.origin,
+                            scheme = m.scheme, host = m.host, port = m.port, primary = m.primary }
       end
       return
    end
@@ -95,6 +97,14 @@ end
 local function origin(scheme, host, port)
    host = host:gsub("^%[(.*)%]$", "%1"):lower()
    return scheme .. "://" .. host .. ":" .. (port or (scheme == "https" and "443" or "80"))
+end
+
+-- A target's origin: key, and what C needs to connect to it.
+local function target_origin(scheme, host, port)
+   local bare = host:gsub("^%[(.*)%]$", "%1"):lower()
+   return { origin = origin(scheme, host, port), scheme = scheme, host = bare,
+            port = port or (scheme == "https" and "443" or "80"),
+            authority = port and (host .. ":" .. port) or host }
 end
 
 local function format_target(method, path, headers, body)
@@ -204,12 +214,12 @@ local function json_decode(s)
    return result
 end
 
--- HAR (HTTP Archive, e.g. browser devtools "Save all as HAR"): the requests
--- on the target origin become targets; other origins are skipped.
+-- HAR (HTTP Archive, e.g. browser devtools "Save all as HAR"): every http(s)
+-- request becomes a target, on whatever origin; other entries are skipped.
 local skip_har_header = { host = true, ["content-length"] = true, connection = true,
                           ["transfer-encoding"] = true, ["keep-alive"] = true }
 
-local function load_har(file, data, want)
+local function load_har(file, data)
    local ok, har = pcall(json_decode, data)
    if not ok then wrk.fail(file .. ": " .. har) end
    local entries = har and har.log and har.log.entries
@@ -225,11 +235,12 @@ local function load_har(file, data, want)
          if not host then host, port = auth:match("^([^:]+):(%d+)$") end
          host = (host or auth):gsub("^.*@", "")
       end
-      if scheme and r.method and origin(scheme, host, port) == want then
+      if scheme and r.method then
          -- percent-encode anything outside printable ASCII (hand-edited HARs)
          path = path:gsub("[^\33-\126]", function(c) return string.format("%%%02X", c:byte()) end)
+         local o = target_origin(scheme, host, port)
          local t = { method = r.method, path = path ~= "" and path or "/", headers = {},
-                     url = scheme .. "://" .. auth .. (path ~= "" and path or "/") }
+                     url = scheme .. "://" .. o.authority .. (path ~= "" and path or "/"), o = o }
          for _, h in ipairs(r.headers or {}) do
             local name = tostring(h.name or "")
             if name ~= "" and name:sub(1, 1) ~= ":" and not skip_har_header[name:lower()] then
@@ -243,7 +254,7 @@ local function load_har(file, data, want)
       end
    end
    if skipped > 0 then
-      io.stderr:write(string.format("%s: skipped %d request(s) not on %s\n", file, skipped, want))
+      io.stderr:write(string.format("%s: skipped %d entries that are not http(s) requests\n", file, skipped))
    end
    return targets
 end
@@ -263,7 +274,7 @@ function wrk.load_targets(file)
    local want = origin(wrk.scheme, wrk.host, wrk.port)
    local targets, cur, n = {}, nil, 0
    if data:match("^%s*{") then
-      targets = load_har(file, data, want)
+      targets = load_har(file, data)
       data = ""
    end
    for line in (data .. "\n"):gmatch("([^\n]*)\n") do
@@ -282,11 +293,9 @@ function wrk.load_targets(file)
          local host, port = auth:match("^(%[.+%]):(%d+)$")
          if not host then host, port = auth:match("^([^:]+):(%d+)$") end
          host = host or auth
-         if origin(scheme, host, port) ~= want then
-            wrk.fail(where .. url .. " is not on " .. want .. " (all targets must share one origin)")
-         end
          if path == "" then path = "/" elseif path:sub(1, 1) ~= "/" then path = "/" .. path end
-         cur = { method = method, path = path, headers = {}, url = scheme .. "://" .. auth .. path }
+         cur = { method = method, path = path, headers = {}, url = scheme .. "://" .. auth .. path,
+                 o = target_origin(scheme, host, port) }
          targets[#targets+1] = cur
       elseif line:sub(1, 1) == "@" then
          local bf, berr = io.open(line:sub(2), "rb")
@@ -299,15 +308,19 @@ function wrk.load_targets(file)
          cur.headers[name] = value
       end
    end
-   if #targets == 0 then wrk.fail(file .. ": no targets on " .. want) end
+   if #targets == 0 then wrk.fail(file .. ": no targets") end
 
    local reqs, meta = {}, {}
    for i, t in ipairs(targets) do
       local headers = {}
       for name, value in pairs(wrk.headers) do headers[name] = value end
+      -- Host: the URL's (or -H Host) on its origin, else the target's own authority
+      local o = t.o
+      if o.origin ~= want then headers["Host"] = o.authority end
       for name, value in pairs(t.headers) do headers[name] = value end
       reqs[i] = format_target(t.method, t.path, headers, t.body or wrk.body)
-      meta[i] = { method = t.method, url = t.url }
+      meta[i] = { method = t.method, url = t.url, origin = o.origin, scheme = o.scheme,
+                  host = o.host, port = o.port, primary = o.origin == want }
    end
    return reqs, meta
 end

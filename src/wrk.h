@@ -63,6 +63,7 @@
 #define OPT_INTERVAL   280
 #define STAGE_TICK_MS  20     // --stages with connections: ramp step
 #define MAX_SOURCE_IPS 64
+#define MAX_RESOLVE    16
 #define LIMITS_INTERVAL_MS 100
 #define SEND_WINDOW_US 100     // -R: sends due this soon go out now (see usec_to_next_send)
 #define RATE_OK_PCT   95.0   // -R: below this share of the target rate, warn
@@ -76,7 +77,26 @@ typedef struct {
     size_t   length;
     char    *method;
     char    *url;
+    char    *origin_name;   // scheme://host:port (normalised)
+    char    *host;          // without brackets
+    char    *port;
+    bool     tls;
+    bool     primary;       // on the URL's origin
+    uint32_t origin;        // index into the origins
 } target;
+
+// --targets: the targets on one scheme, host and port, and the connections serving them.
+typedef struct {
+    char     *name;
+    char     *host;
+    char     *port;
+    bool      tls;
+    bool      primary;
+    uint64_t *list;          // its targets, in file order
+    uint64_t  count;
+    uint64_t  connections;
+    struct addrinfo *addr;   // NULL: the URL's origin (thread->addr)
+} target_origin;
 
 // Per thread and target; merged after the run.
 typedef struct {
@@ -122,7 +142,7 @@ typedef struct {
     uint64_t iv_complete, iv_bytes, iv_status[600];
     errors   iv_errors;
     target_stats *tstats;   // --targets: one per target
-    uint64_t tnext;         // --targets: next position in the round-robin
+    uint64_t *tnext;        // --targets: next position in each origin's round-robin
 } thread;
 
 typedef struct {
@@ -164,6 +184,9 @@ typedef struct connection {
     uint64_t corrected_start; // -R: where corrected latency starts for this batch
     uint64_t idle_since;      // -R: when the connection last became free to send
     uint64_t tfirst;          // --targets: round-robin position of the batch in flight
+    uint32_t origin;          // --targets: the origin this connection serves
+    struct addrinfo *addr;    // its address (NULL: thread->addr)
+    char *sni;                // its TLS server name (NULL: cfg.host)
     char *tbuf;               // --targets with -p: the batch
     size_t tcap;
     bool has_pending;

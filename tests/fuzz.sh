@@ -13,7 +13,7 @@ for t in threshold args hist targets intervals; do
   # no leak checks: --resolve keeps its parsed copy for the whole run by design.
   if ASAN_OPTIONS=detect_leaks=0 "$bin" "$corpus" -max_total_time="$SECONDS_EACH" -timeout=5 -rss_limit_mb=1024 \
        -close_fd_mask=3 -detect_leaks=0 -artifact_prefix="obj/crash-$t-" > "obj/fuzz-$t.log" 2>&1; then
-    echo "ok   fuzz-$t $(grep -Eo '#[0-9]+' "obj/fuzz-$t.log" | tail -1) runs"
+    echo "ok   fuzz-$t $(sed -n 's/^Done \([0-9]*\) runs.*/\1/p' "obj/fuzz-$t.log") runs"
   else
     echo "FAIL fuzz-$t (see obj/fuzz-$t.log)"; tail -40 "obj/fuzz-$t.log"; fail=1
   fi

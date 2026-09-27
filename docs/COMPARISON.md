@@ -74,7 +74,7 @@ Ranked by how often the gap makes someone choose another tool.
 | # | Gap | Approach |
 |---|---|---|
 | G6 ✅ P20 | **Aggregate-only stats for `--targets`/HAR.** The user can't see which endpoint is slow. | One histogram per target (they're fixed-size). Add `--group-by target` in text and JSON. A Lua `wrk.tag(name)` call in `request()` gives the same for scripts. |
-| G7 | **All targets must share one origin.** A real HAR session spans API, auth and CDN, and those requests are skipped. | One connection pool per origin per thread. Even simple version: allow N origins, round-robin as now. |
+| G7 ✅ P21 | **All targets must share one origin.** A real HAR session spans API, auth and CDN, and those requests are skipped. | One connection pool per origin per thread. Even simple version: allow N origins, round-robin as now. |
 | G8 → GATF | **No shared data across threads.** Lua environments are per thread, so `users.csv` has to be split by hand. Gatling feeders and k6 `SharedArray` handle this. | `--data users.csv`, loaded once, read-only and shared, plus an atomic cursor: `wrk.data.next()`. No general shared mutable state; that keeps it lock-free. |
 | G9 ✅ P15 | **No published, reproducible benchmark.** The README says "best engineered" but shows no evidence. Also no proof that the llhttp swap, Windows shim and new counters didn't make it slower than wrk. | Add a `bench/` harness with a fixed server (nginx or a Go hello-world, pinned with `taskset`). Compare wrk, wrk2, wperfk, oha, vegeta, bombardier and k6 on: max req/s per client core, client CPU at a fixed 10k req/s, RSS at 10k connections, and the latency floor added by the tool. Run it in CI as a regression gate against wrk. |
 | G10 ✅ P13 | **No test that proves the CO correction.** smoke.sh only checks that runs complete. | Test server with `--stall 1s every 10s`. At `-R 1000`, assert that corrected p99 ≥ ~1 s and uncorrected p99 is much lower. This is wrk2's famous demo, turned into a test. Also add unit tests for the rate parser, the targets and HAR parsers, and histogram merge. Fuzz the targets and HAR parsers. |
@@ -111,7 +111,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P18 | `--stages` for rate and connections (what GATF's open-model stages drive) | G2 | ✅ |
 | P19 | Per-interval JSON lines with mergeable histograms (what GATF's live view reads) | G5 | ✅ |
 | P20 | Per-target stats in `--json` | G6 | ✅ |
-| P21 | Targets on several origins | G7 | |
+| P21 | Targets on several origins | G7 | ✅ |
 | P22 | HTTP/2 (h2, h2c) via nghttp2 | G1 | |
 | P23 | HTTP/3 via ngtcp2 + nghttp3 | G1 | |
 | P24 | Performance pass from the P15 profiles (oha's higher req/s per server core first) | G9 | |

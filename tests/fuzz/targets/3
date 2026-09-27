@@ -1,0 +1,7 @@
+GET http://api.test:8080/a
+
+GET https://cdn.test/b.js
+X-A: 1
+
+POST http://[::1]:9000/c
+@/nonexistent

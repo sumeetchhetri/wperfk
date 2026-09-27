@@ -178,7 +178,7 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 | `--cacert <F>` | CA bundle for `--verify`; implies `--verify` |
 | `--cert <F>`, `--key <F>` | Client certificate and key (PEM) for mutual TLS |
 | `--sni <S>` | TLS server name for SNI and verification (default: URL host) |
-| `--resolve <H:P:A>` | Connect to address A for host H port P, keeping H for Host, SNI and verification (curl syntax) |
+| `--resolve <H:P:A>` | Connect to address A for host H port P, keeping H for Host, SNI and verification (curl syntax). Repeatable, e.g. one per `--targets` origin |
 | `--unix-socket <P>` | Connect to a Unix socket; the URL still sets Host, path and scheme (like curl) |
 | `--prometheus <[H:]P>` | Serve live metrics at `/metrics` (default host 127.0.0.1) |
 | `--threshold <E>` | Pass/fail criterion, repeatable or comma-separated. Any failure gives exit code 4 (see below) |
@@ -211,7 +211,7 @@ A metric with no data (for example latency when nothing completed) fails its thr
 
 **Target rate.** In `-R` mode the report adds a `Rate:` line: the share of scheduled requests that completed, and the worst schedule lag. Below 95% it adds a warning with the likely cause. If the measured response time means the connections can't carry the rate (one request, or one `-p` batch, in flight per connection), it says so and suggests a `-c` value. Otherwise the server, or this machine's CPU, couldn't keep up. Either way the latency includes the time requests waited behind the schedule.
 
-**Targets file** (vegeta's HTTP format, or a HAR file). Targets are separated by a blank line, lines starting with `#` are comments, and `@file` sets the body. All targets must share one scheme, host and port. `-H` headers and `--body` apply to every target unless it sets its own:
+**Targets file** (vegeta's HTTP format, or a HAR file). Targets are separated by a blank line, lines starting with `#` are comments, and `@file` sets the body. `-H` headers and `--body` apply to every target unless it sets its own:
 
 ```
 GET https://api.example.com/users
@@ -222,7 +222,9 @@ Content-Type: application/json
 @user.json
 ```
 
-A HAR file (browser devtools, "Save all as HAR") works as a targets file directly. Requests on the target origin are replayed round-robin with their methods, headers and bodies; requests to other origins are skipped and reported.
+A HAR file (browser devtools, "Save all as HAR") works as a targets file directly. Every http(s) request in it is replayed round-robin with its method, headers and body; other entries (e.g. `wss://`) are skipped and reported.
+
+**Several origins.** Targets may be on any number of origins (scheme, host, port; http and https mixed). Each connection serves one origin and cycles through that origin's targets. Connections are split in proportion to the number of targets per origin (largest remainder, at least one each, so `-c` must be at least the number of origins) and interleaved across threads. This keeps the request mix of a single-origin file: in `-R` mode each origin gets exactly its connections' share of the rate, so every target is sent about equally often; in closed loop a slower origin completes fewer requests than its share. A `--stages` connection ramp opens them in that interleaved order, so while fewer connections are open than there are origins, some origins get none. Each origin is resolved on its own (`--resolve` applies per host and port, and is repeatable) and gets its own Host header (the URL's origin keeps the URL's or `-H` Host) and TLS server name (`--sni` applies to the URL's origin only). `--source-ip` applies to every origin; `--unix-socket` allows one origin. The report prints the origins and their connections; `--json` has them in `origins`.
 
 **Per-target stats.** Each thread sends its targets round-robin (`-p N`: N consecutive targets per batch) and attributes every response to its target: requests, errors (status ≥ 400, `--expect-*` mismatches, and read/write/timeout errors of a request in flight; connect errors belong to no target) and latency (corrected in `-R` mode). `--json` has them in `targets`, and `--latency` prints a table (the first 50 targets). Per-target histograms have 2 significant digits (1% resolution), ~31 KB per target per thread, kept only with `--json` or `--latency`, and capped at 256 MB in total: beyond that the later targets get `"latency":null` and a warning. Thresholds stay global. Per-target stats are not carried through `--hist-out` / `merge`.
 
@@ -266,10 +268,11 @@ wperfk merge --intervals node*.jsonl > combined.jsonl  # --interval-out lines, p
  "connect":{"min":…,"max":…,"mean":…,…},"tls":{…},
  "stages":null,
  "targets":[{"method":"GET","url":"http://…/users","requests":101,"errors":{"total":0,…},"latency":{…}},…],
+ "origins":[{"origin":"http://api.example.com:80","targets":4,"connections":3},…],
  "thresholds":{"passed":true,"results":[{"expr":"p99<250ms","pass":true,"actual":6360.00,"limit":250000.00}]}}
 ```
 
-`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. `targets` is `null` without `--targets`, else one object per target in file order: `method`, `url`, `requests`, `errors` (`total`, `read`, `write`, `timeout`, `status`, `mismatch`) and `latency` (as above, or `null` past the memory cap). `stages` is `null` without `--stages`, else one object per stage: `duration_s`, `from`, `to`, `unit` (`req/s` or `connections`), `requests`, `achieved_pct` (`null` for connection stages and 0 s steps) and `latency` (as above). `connect` is the TCP connect time and `tls` the TLS handshake after it, one value per connection opened; `reconnects` counts new connections that were not caused by an error: the server closed the connection (`Connection: close`, or its idle timeout while nothing was in flight), or `--no-keepalive`. The text report prints `Reconnects:` when there were any, and `Connect:` / `TLS:` lines with `--latency` or `--no-keepalive`. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
+`stopped_by` is `duration`, `requests`, `bailout`, `signal`, or `merged` for `wperfk merge`. `mode` is `closed` or `rate`. In `closed` mode, `latency` and `latency_uncorrected` are identical. `errors.status` counts responses ≥ 400; `errors.mismatch` counts `--expect-*` failures. `rate_achieved_pct`, `schedule_lag_max_us` and `rate_limited_by` (`none`, `connections` or `unknown`) are `null` in `closed` mode. `origins` is `null` without `--targets`, else one object per origin (in order of first appearance): `origin` (`scheme://host:port`), `targets` and `connections`. `targets` is `null` without `--targets`, else one object per target in file order: `method`, `url`, `requests`, `errors` (`total`, `read`, `write`, `timeout`, `status`, `mismatch`) and `latency` (as above, or `null` past the memory cap). `stages` is `null` without `--stages`, else one object per stage: `duration_s`, `from`, `to`, `unit` (`req/s` or `connections`), `requests`, `achieved_pct` (`null` for connection stages and 0 s steps) and `latency` (as above). `connect` is the TCP connect time and `tls` the TLS handshake after it, one value per connection opened; `reconnects` counts new connections that were not caused by an error: the server closed the connection (`Connection: close`, or its idle timeout while nothing was in flight), or `--no-keepalive`. The text report prints `Reconnects:` when there were any, and `Connect:` / `TLS:` lines with `--latency` or `--no-keepalive`. In `thresholds`, `actual` and `limit` are in µs for latency and lag, in % for `achieved` and `errors<N%`, and plain numbers otherwise; `actual` is `null` when there was no data.
 
 ## Release assets
 
@@ -343,7 +346,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P18 | `--stages`: rate and connection ramps in one run, exact per-stage schedules and stats; every thread stops exactly at the end of the run (a slow `-R` could overrun `-d` by up to 2 s) | ✅ done |
 | P19 | `--interval-out`: one JSON line per interval (counts, errors, status codes, stage, exact sparse histograms), aligned to the run origin; `merge --intervals` merges nodes by index | ✅ done |
 | P20 | Per-target statistics: requests, errors and latency per `--targets` entry in `--json` and the `--latency` report; C serves the targets (no Lua call per request) | ✅ done |
-| P21 | Targets on more than one origin | planned |
+| P21 | Targets on more than one origin: one origin per connection, connections split by targets per origin, http and https mixed, `--resolve` per host | ✅ done |
 | P22 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
 | P23 | HTTP/3 via ngtcp2 and nghttp3 | planned |
 | P24 | Performance pass from the P15 profiles | planned |

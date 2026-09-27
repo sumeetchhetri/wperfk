@@ -154,7 +154,7 @@ e = lambda m, url, h=(), body=None: {"request": {"method": m, "url": url,
 json.dump({"log": {"version": "1.2", "entries": [
     e("GET", u + "/har-get", [(":authority", "x"), ("Accept", "*/*")]),
     e("POST", u + "/expect-post", [("X-Test", "1"), ("Content-Length", "999")], "hello-wperfk"),
-    e("GET", "https://cdn.example.com/skipped.js")]}}, open(sys.argv[1], "w"))
+    e("GET", "wss://cdn.example.com/skipped")]}}, open(sys.argv[1], "w"))
 PYEOF2
 $PY -c "import urllib.request as u;u.urlopen('http://127.0.0.1:$HTTP/__reset')"
 expect har              "d['requests']>0 and set(d['status_codes'])=={'200'}" -t1 -c2 -d1s --targets "$tmp/t.har"
@@ -213,7 +213,9 @@ $PY -c "
 import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('127.0.0.1', $GONE)); s.listen(8); c, _ = s.accept(); c.close(); s.close()" & gone=$!
 sleep 0.5
-expect refused          "d['requests']==0 and d['errors']['connect']>0 and d['errors']['read']==0 and d['connections_opened']==0" \
+# (up to -c connections can reach its accept queue before it closes: those connect, then
+# reset as read errors; every later attempt is refused)
+expect refused          "d['requests']==0 and d['errors']['connect']>0 and d['errors']['read']<=d['connections'] and d['connections_opened']<=d['connections']" \
        -t1 -c2 -d1s http://127.0.0.1:$GONE/
 kill $gone 2>/dev/null
 # timeouts count only requests in flight: 4 connections at 1 req/s idle 4 s each, no timeouts;
@@ -393,6 +395,46 @@ out=$("$BIN" -t1 -c2 -d1s --latency --targets "$tmp/pt.txt" 2>&1)
 if echo "$out" | grep -q "^Targets" && echo "$out" | grep -qE "^ +3  GET +http://127.0.0.1:$HTTP/slow"; then echo "ok   targets-table"
 else echo "FAIL targets-table"; echo "$out"; fail=1; fi
 expect targets-null     "d['targets'] is None" -t1 -c2 -d1s $B
+
+# P21: targets on two origins (http and https, the second via --resolve). Both get
+# requests with their own Host, connections split by targets per origin (3:1 of 4),
+# and the per-target stats stay right.
+cat > "$tmp/mo.txt" <<EOF
+GET http://127.0.0.1:$HTTP/mo-a
+
+GET http://127.0.0.1:$HTTP/mo-b
+
+POST http://127.0.0.1:$HTTP/expect-post
+
+GET https://wperfk.invalid:$HTTPS/mo-c
+EOF
+hits_tls() { $PY -c "import json,ssl,urllib.request as u;print(json.dumps(json.load(u.urlopen('https://localhost:$HTTPS/__hits',context=ssl._create_unverified_context()))))"; }
+mo_check() {   # name wperfk-args...
+  local name=$1; shift
+  reset; $PY -c "import ssl,urllib.request as u;u.urlopen('https://localhost:$HTTPS/__reset',context=ssl._create_unverified_context())"
+  "$BIN" --json "$@" --resolve wperfk.invalid:$HTTPS:127.0.0.1 --targets "$tmp/mo.txt" 2>"$tmp/err" > "$tmp/out.json"
+  hits > "$tmp/h1.json"; hits_tls > "$tmp/h2.json"
+  if $PY -c "
+import json, sys
+d = json.load(open(sys.argv[1])); h1 = json.load(open(sys.argv[2])); h2 = json.load(open(sys.argv[3]))
+t, o = d['targets'], d['origins']
+assert [(x['origin'], x['targets'], x['connections']) for x in o] == [('http://127.0.0.1:$HTTP', 3, 3), ('https://wperfk.invalid:$HTTPS', 1, 1)], o
+seen = [h1.get('GET /mo-a', 0), h1.get('GET /mo-b', 0), h1.get('POST /expect-post', 0), h2.get('GET /mo-c', 0)]
+assert all(s > 0 for s in seen), seen
+for x, s in zip(t, seen): assert 0 <= s - x['requests'] <= d['pipeline'] * 3, (x, s)
+assert h1.get('Host 127.0.0.1:$HTTP', 0) == sum(seen[:3]) and h2.get('Host wperfk.invalid:$HTTPS', 0) == seen[3], (h1, h2)
+assert [x['errors']['status'] for x in t] == [0, 0, t[2]['requests'], 0] == [0, 0, d['errors']['total'], 0]
+assert d['tls_handshakes'] >= 1 and d['connections_opened'] >= 4
+" "$tmp/out.json" "$tmp/h1.json" "$tmp/h2.json"; then echo "ok   $name"; else echo "FAIL $name"; cat "$tmp/out.json" "$tmp/err" "$tmp/h1.json" "$tmp/h2.json"; fail=1; fi
+}
+mo_check origins             -t2 -c4 -d1s
+mo_check origins-rate-pipe   -t1 -c4 -d2s -R 200 -p 2
+if "$BIN" -t1 -c4 -d1s --resolve wperfk.invalid:$HTTPS:127.0.0.1 --targets "$tmp/mo.txt" 2>&1 | grep -q "2 origins: http://127.0.0.1:$HTTP (3 conns), https://wperfk.invalid:$HTTPS (1 conns)"
+then echo "ok   origins-header"; else echo "FAIL origins-header"; fail=1; fi
+for bad in "-t1 -c1"; do
+  "$BIN" $bad -d1s --resolve wperfk.invalid:$HTTPS:127.0.0.1 --targets "$tmp/mo.txt" >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 1 ]; then echo "ok   origins-invalid $bad"; else echo "FAIL origins-invalid $bad rc=$rc"; fail=1; fi
+done
 
 PROM=$((18990+OFF))
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!
