@@ -6,6 +6,8 @@
 #include "hdr_histogram.h"
 #include "stats.h"
 #include "prometheus.h"
+#include "h2.h"
+#include "mux.h"
 
 // Max recordable latency of 1 day
 #define MAX_LATENCY (24LL * 60 * 60 * 1000000)
@@ -56,7 +58,13 @@ static struct config {
     int      source_count;
     struct sockaddr_storage source[MAX_SOURCE_IPS];
     socklen_t source_len[MAX_SOURCE_IPS];
+    bool     http2;      // --http2 (TLS, ALPN h2) or --h2c (cleartext, prior knowledge)
+    bool     h2c;
+    uint64_t streams;    // HTTP/2: -p, max concurrent streams per connection
+    char    *authority;  // HTTP/2: :authority of requests without a Host header
 } cfg;
+
+bool mux_want_headers, mux_want_body;
 
 static struct {
     stats *requests;
@@ -152,6 +160,9 @@ static void usage() {
            "                           Omit for closed-loop max throughput.     \n"
            "                           Also N/<dur>: 50/1s, 3000/1m, 5/100ms     \n"
            "    -p, --pipeline    <N>  Pipeline N requests per connection       \n"
+           "                           (HTTP/2: N concurrent streams, default 1) \n"
+           "        --http2            HTTP/2 over TLS (ALPN h2; https URLs)     \n"
+           "        --h2c              HTTP/2 cleartext, prior knowledge (http)  \n"
            "        --stages     <S>   Load shape: DUR:TARGET,... each a linear  \n"
            "                           ramp from the previous target (from 0);  \n"
            "                           0s steps. TARGET is req/s, or connections\n"
@@ -227,7 +238,8 @@ int main(int argc, char **argv) {
         dup2(STDERR_FILENO, STDOUT_FILENO);
     }
 
-    script_request_defaults(cfg.method, cfg.body, cfg.body_len, cfg.pipeline);
+    // HTTP/2: -p is streams, not a pipelined batch: request() makes one request.
+    script_request_defaults(cfg.method, cfg.body, cfg.body_len, cfg.http2 ? 1 : cfg.pipeline);
     script_targets(cfg.targets);
 
     char *schema  = copy_url_part(url, &parts, UF_SCHEMA);
@@ -236,6 +248,10 @@ int main(int argc, char **argv) {
     char *service = port ? port : schema;
 
     if (!strncmp("https", schema, 5)) {
+        if (cfg.http2) {
+            cfg.tls.alpn     = (const unsigned char *) "\x02h2";
+            cfg.tls.alpn_len = 3;
+        }
         if ((cfg.ctx = ssl_init(&cfg.tls)) == NULL) {
             fprintf(stderr, "unable to initialize SSL\n");
             ERR_print_errors_fp(stderr);
@@ -244,6 +260,11 @@ int main(int argc, char **argv) {
     }
 	
     cfg.host = cfg.tls.sni ? (char *) cfg.tls.sni : host;
+    if (cfg.http2) {
+        h2_init();
+        bool v6 = strchr(host, ':') != NULL;
+        aprintf(&cfg.authority, "%s%s%s%s%s", v6 ? "[" : "", host, v6 ? "]" : "", port ? ":" : "", port ? port : "");
+    }
 
     char *connect_host = host, *connect_service = service;
     for (int r = 0; r < cfg.resolve_count; r++) {   // the first spec for this host and port wins
@@ -341,8 +362,11 @@ int main(int argc, char **argv) {
             uint64_t per_call = cfg.targets ? 1 : script_verify_request(t->L);   // requests in one request() result
             cfg.dynamic  = !cfg.targets && !script_is_static(t->L);
             cfg.pipeline = per_call;
-            if (cfg.targets) {
-                targets_init(t, pipeline, connect_host);
+            if (cfg.targets) {   // HTTP/2: one target per stream, -p is the stream count
+                targets_init(t, cfg.http2 ? 1 : pipeline, connect_host);
+                if (cfg.http2) cfg.pipeline = cfg.streams;
+            } else if (cfg.http2) {
+                cfg.pipeline = cfg.streams;   // HTTP/2: streams, each request its own
             } else if (cfg.dynamic && pipeline > 1) {
                 if (per_call == 1) {        // request() returns one: batch -p of them
                     cfg.batch    = pipeline;
@@ -357,6 +381,8 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "warning: script delay() ignored in -R mode (the rate scheduler paces requests)\n");
                 cfg.delay = false;
             }
+            mux_want_headers = script_want_response(t->L);
+            mux_want_body    = mux_want_headers || cfg.expect_body;
             if (script_want_response(t->L)) {
                 parser_settings.on_header_field = header_field;
                 parser_settings.on_header_value = header_value;
@@ -458,6 +484,7 @@ int main(int argc, char **argv) {
         errors.timeout += t->errors.timeout;
         errors.status  += t->errors.status;
         errors.mismatch += t->errors.mismatch;
+        errors.reset   += t->errors.reset;
         for (int s = 0; s < 600; s++) status_codes[s] += t->status_codes[s];
 
         hdr_add(latency_histogram, t->latency_histogram);
@@ -508,9 +535,11 @@ int main(int argc, char **argv) {
 
     printf("  %"PRIu64" requests in %s, %sB read\n",
             complete, runtime_msg, format_binary(bytes));
-    if (errors.connect || errors.read || errors.write || errors.timeout) {
-        printf("  Socket errors: connect %d, read %d, write %d, timeout %d\n",
+    if (errors.connect || errors.read || errors.write || errors.timeout || errors.reset) {
+        printf("  Socket errors: connect %d, read %d, write %d, timeout %d",
                errors.connect, errors.read, errors.write, errors.timeout);
+        if (errors.reset) printf(", reset %u", errors.reset);   // HTTP/2 streams
+        printf("\n");
     }
     print_conn_report(&cr, cfg.latency || cfg.no_keepalive);
 
@@ -618,6 +647,16 @@ static void close_connection(thread *thread, connection *c) {
         SOCK(c)->close(c);
         wpk_close(c->fd);
     }
+    if (c->mux) {   // HTTP/2: streams in flight die with the session
+        h2_free(c);
+        for (uint64_t i = 0; i < cfg.streams; i++) {
+            if (c->streams[i].id >= 0) mux_release(c, &c->streams[i]);
+        }
+    }
+    c->inflight = 0;
+    c->mux_sent = 0;
+    c->goaway   = false;
+    c->out_off  = c->out_len = 0;
     c->fd          = -1;
     c->connected   = false;
     c->has_pending = false;
@@ -671,6 +710,13 @@ void *thread_main(void *arg) {
 
     if (!cfg.dynamic && !target_count) {
         script_request(thread->L, &request, &length);
+        if (cfg.http2) {
+            const char *err;
+            if (!(thread->mux_static = hreq_parse(request, length, cfg.h2c ? "http" : "https", cfg.authority, &err))) {
+                fprintf(stderr, "request cannot be sent over HTTP/2: %s\n", err);
+                exit(1);
+            }
+        }
     }
     if (target_count) {
         thread->tstats = zcalloc(target_count * sizeof(target_stats));
@@ -704,6 +750,11 @@ void *thread_main(void *arg) {
         c->caught_up  = true;
         c->active     = !cfg.stages.conns;
         c->fd         = -1;
+        if (cfg.http2) {
+            c->streams = zcalloc(cfg.streams * sizeof(stream));
+            for (uint64_t k = 0; k < cfg.streams; k++) c->streams[k].id = -1;
+            c->mux_timer_id = -1;
+        }
         // Rate mode: stagger connects 5 msec apart within thread (wrk2); with --stages
         // the schedule itself spreads the connections, so connect now.
         // Closed loop: connect now, like wrk. Zero-delay timers here left the server
@@ -865,7 +916,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
 
 static void report_errors(thread *thread) {
     errors *e = &thread->errors;
-    uint64_t sum = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
+    uint64_t sum = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch + e->reset;
     if (sum > thread->errors_reported) {
         uint64_t total = __sync_add_and_fetch(&errors_total, sum - thread->errors_reported);
         thread->errors_reported = sum;
@@ -925,7 +976,11 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
     uint64_t maxAge = now - (cfg.timeout * 1000);
 
     for (uint64_t i = 0; i < thread->connections; i++, c++) {
-        if (c->has_pending && maxAge > c->start) {   // idle connections cannot time out
+        if (c->streams) {   // HTTP/2: every stream in flight
+            for (uint64_t k = 0; k < cfg.streams; k++) {
+                if (c->streams[k].id >= 0 && maxAge > c->streams[k].start) thread->errors.timeout++;
+            }
+        } else if (c->has_pending && maxAge > c->start) {   // idle connections cannot time out
             thread->errors.timeout++;
             target_stats *ts = target_in_flight(c);
             if (ts) ts->errors.timeout++;
@@ -988,8 +1043,10 @@ static uint64_t usec_to_next_send(connection *c) {
 
     if (!cfg.rate) return 0; // closed loop: send as soon as possible
 
-    uint64_t next_start_time = cfg.stages.count ? stage_due(c, c->complete)
-                                                : c->thread_start + (c->complete / c->throughput);
+    // The next request's place in the schedule (HTTP/2: after those in flight).
+    uint64_t k = c->complete + c->inflight;
+    uint64_t next_start_time = cfg.stages.count ? stage_due(c, k)
+                                                : c->thread_start + (k / c->throughput);
 
     // How far this send is behind its place in the original schedule.
     thread *t = c->thread;
@@ -1012,7 +1069,7 @@ static uint64_t usec_to_next_send(connection *c) {
             // This is the first fall-behind since we were last caught up
             c->caught_up = false;
             c->catch_up_start_time = now;
-            c->complete_at_catch_up_start = c->complete;
+            c->complete_at_catch_up_start = k;
             if (cfg.stages.count) {   // catch up at twice the rate due now
                 double r = stages_value_at(&cfg.stages, now - cfg.stages_origin) / cfg.connections;
                 c->catch_up_throughput = MAX(r, 1.0) * 2 / 1e6;
@@ -1021,7 +1078,7 @@ static uint64_t usec_to_next_send(connection *c) {
 
         // Figure out if it's time to send, per catch up throughput:
         uint64_t complete_since_catch_up_start =
-                c->complete - c->complete_at_catch_up_start;
+                k - c->complete_at_catch_up_start;
 
         next_start_time = c->catch_up_start_time +
                 (complete_since_catch_up_start / c->catch_up_throughput);
@@ -1085,6 +1142,7 @@ static void next_targets(thread *t, connection *c) {
 // request order, so it is the batch's first plus the responses already in
 // (a FIFO of consecutive positions in the origin's round-robin).
 static target_stats *target_in_flight(connection *c) {
+    if (c->mux) return NULL;   // HTTP/2: each stream carries its own (stream.ts)
     if (!target_count || !c->has_pending || !c->pending || c->pending > cfg.pipeline) return NULL;
     target_origin *o = &origins[c->origin];
     return &c->thread->tstats[o->list[(c->tfirst + cfg.pipeline - c->pending) % o->count]];
@@ -1096,27 +1154,26 @@ static int response_begin(llhttp_t *parser) {
     return 0;
 }
 
-static int response_complete(llhttp_t *parser) {
-    connection *c = parser->data;
+// One response, any protocol: counters, status codes, expectations and
+// response(). headers NULL: don't call response(). false: the run is over
+// (the response is not counted), leave the connection alone.
+static bool count_response(connection *c, int status, buffer *headers, buffer *body,
+                           target_stats *ts, uint64_t now, int *stage_now, bool *last) {
     thread *thread = c->thread;
-    uint64_t now = time_us();
-    int status = parser->status_code;
-    bool last = false;
-
-    c->in_response = false;
+    *last = false;
 
     if (stop) {
         aeStop(thread->loop);
-        goto done;
+        return false;
     }
 
     if (cfg.requests && !thread->warming) {
         uint64_t n = __sync_add_and_fetch(&responses_total, 1);
         if (n > cfg.requests) {
             aeStop(thread->loop);
-            goto done;
+            return false;
         }
-        last = (n == cfg.requests);
+        *last = (n == cfg.requests);
     }
 
     // --interval-out: a response belongs to the interval in which it completed
@@ -1124,11 +1181,10 @@ static int response_complete(llhttp_t *parser) {
 
     thread->complete++;
     thread->requests++;
-    target_stats *ts = target_in_flight(c);
     if (ts) ts->requests++;
-    int stage_now = cfg.stages.count && !thread->warming
-                  ? stages_index_at(&cfg.stages, now > cfg.stages_origin ? now - cfg.stages_origin : 0) : -1;
-    if (stage_now >= 0) thread->stage_requests[stage_now]++;
+    *stage_now = cfg.stages.count && !thread->warming
+               ? stages_index_at(&cfg.stages, now > cfg.stages_origin ? now - cfg.stages_origin : 0) : -1;
+    if (*stage_now >= 0) thread->stage_requests[*stage_now]++;
 
     if (status > 399) {
         thread->errors.status++;
@@ -1140,27 +1196,61 @@ static int response_complete(llhttp_t *parser) {
     }
 
     if ((cfg.expect_status_set && (status <= 0 || status >= 600 || !cfg.expect_status[status])) ||
-        (cfg.expect_body && !contains(c->body.buffer, c->body.cursor - c->body.buffer, cfg.expect_body))) {
+        (cfg.expect_body && !contains(body->buffer, body->cursor - body->buffer, cfg.expect_body))) {
         thread->errors.mismatch++;
         if (ts) ts->errors.mismatch++;
         if (cfg.bailout) report_errors(thread);
     }
 
-    if (c->headers.buffer) {
-        *c->headers.cursor++ = '\0';
-        script_response(thread->L, status, &c->headers, &c->body);
-        c->state = FIELD;
+    if (headers) {
+        script_response(thread->L, status, headers, body);
     } else if (cfg.expect_body) {
-        buffer_reset(&c->body);
+        buffer_reset(body);
     }
 
     if (now >= thread->stop_at) {
         aeStop(thread->loop);
-        goto done;
+        return false;
     }
 
     // Count all responses (including pipelined ones:)
     c->complete++;
+    return true;
+}
+
+// One response's latency, everywhere it is reported (HTTP/1.1 and HTTP/2 alike).
+static void record_latency(thread *thread, uint64_t now, uint64_t corrected_start,
+                           uint64_t actual_start, int stage_now, target_stats *ts) {
+    uint64_t corrected = now - corrected_start, actual = now - actual_start;
+    hdr_record_value(thread->latency_histogram, corrected);
+    hdr_record_value(thread->u_latency_histogram, actual);
+    if (thread->iv_latency)   hdr_record_value(thread->iv_latency, corrected);
+    if (thread->iv_u_latency) hdr_record_value(thread->iv_u_latency, actual);
+    if (stage_now >= 0) hdr_record_value(thread->stage_histogram[stage_now], corrected);
+    if (ts && ts->latency) hdr_record_value(ts->latency, corrected);
+}
+
+static void last_response(thread *thread) {
+    stopped_by = STOP_REQUESTS;
+    stop = 1;
+    aeStop(thread->loop);
+}
+
+static int response_complete(llhttp_t *parser) {
+    connection *c = parser->data;
+    thread *thread = c->thread;
+    uint64_t now = time_us();
+    int status = parser->status_code, stage_now;
+    bool last;
+
+    c->in_response = false;
+
+    if (c->headers.buffer) *c->headers.cursor++ = '\0';
+    target_stats *ts = target_in_flight(c);   // before c->pending moves on
+    bool counted = count_response(c, status, c->headers.buffer ? &c->headers : NULL, &c->body, ts,
+                                  now, &stage_now, &last);
+    c->state = FIELD;
+    if (!counted) goto done;
 
     // Note that expected start time is computed based on the completed
     // response count seen at the beginning of the last request batch sent.
@@ -1172,6 +1262,7 @@ static int response_complete(llhttp_t *parser) {
     uint64_t expected_latency_start = cfg.rate ? c->corrected_start : c->actual_latency_start;
 
     int64_t expected_latency_timing = now - expected_latency_start;
+    uint64_t corrected_start = expected_latency_start;
 
     if (expected_latency_timing < 0) {
         printf("\n\n ---------- \n\n");
@@ -1206,21 +1297,10 @@ static int response_complete(llhttp_t *parser) {
 
     // Record if needed, either last in batch or all, depending in cfg:
     if (cfg.record_all_responses || !c->has_pending) {
-        hdr_record_value(thread->latency_histogram, expected_latency_timing);
-
-        uint64_t actual_latency_timing = now - c->actual_latency_start;
-        hdr_record_value(thread->u_latency_histogram, actual_latency_timing);
-        if (thread->iv_latency)   hdr_record_value(thread->iv_latency, expected_latency_timing);
-        if (thread->iv_u_latency) hdr_record_value(thread->iv_u_latency, actual_latency_timing);
-        if (stage_now >= 0) hdr_record_value(thread->stage_histogram[stage_now], expected_latency_timing);
-        if (ts && ts->latency) hdr_record_value(ts->latency, expected_latency_timing);
+        record_latency(thread, now, corrected_start, c->actual_latency_start, stage_now, ts);
     }
 
-    if (last) {
-        stopped_by = STOP_REQUESTS;
-        stop = 1;
-        aeStop(thread->loop);
-    }
+    if (last) last_response(thread);
 
     if (!c->active && !c->has_pending) {   // a --stages ramp is closing this connection
         close_connection(thread, c);
@@ -1259,6 +1339,22 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
     if (c->ssl) hdr_record_value(thread->tls_histogram, now - c->tcp_at);
     c->connected  = true;
     c->idle_since = now;
+
+    if (cfg.http2) {
+        if (cfg.ctx && !ssl_alpn_is(c, "h2")) {
+            static volatile int reported = 0;
+            if (__sync_bool_compare_and_swap(&reported, 0, 1)) {
+                fprintf(stderr, "%s did not select HTTP/2 (ALPN h2); omit --http2 to test HTTP/1.1\n", cfg.host);
+                exit(1);
+            }
+            goto error;
+        }
+        if (h2_open(c)) goto error;
+        aeDeleteFileEvent(loop, fd, AE_WRITABLE);
+        aeCreateFileEvent(loop, fd, AE_READABLE, mux_readable, c);
+        mux_settle(c);   // SETTINGS and the first requests
+        return;
+    }
 
     llhttp_init(&c->parser, HTTP_RESPONSE, &parser_settings);
     llhttp_set_lenient_optional_cr_before_lf(&c->parser, 1); // http_parser accepted bare LF
@@ -1399,6 +1495,274 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
     reconnect_socket(c->thread, c);
 }
 
+// ---------------------------------------------------------------------------
+// HTTP/2 (P22): one nghttp2 session per connection, up to -p streams in flight
+// (fewer if the server's SETTINGS_MAX_CONCURRENT_STREAMS is lower). Each stream
+// is one request with its own latency, scheduled like a connection of its own:
+// in -R mode request k of a connection is due at thread_start + k/throughput.
+
+#define MUX_OUT_BATCH 16384   // gather frames up to this much per socket write
+
+static uint64_t mux_limit(connection *c) {
+    return MIN(cfg.streams, h2_max_streams(c));
+}
+
+static void mux_release(connection *c, stream *s) {
+    s->id = -1;
+    hreq_unref(s->req);
+    s->req = NULL;
+    buffer_reset(&s->headers);
+    buffer_reset(&s->body);
+}
+
+// The next request to send: the static one, or the next of request()'s results.
+static stream *mux_take_request(connection *c, stream *s) {
+    thread *thread = c->thread;
+    hreq_set *set = thread->mux_static;
+    if (cfg.dynamic) {
+        if (!c->mux_reqs || c->mux_next >= c->mux_reqs->n) {
+            hreq_unref(c->mux_reqs);
+            c->mux_next = 0;
+            script_request(thread->L, &c->request, &c->length);
+            const char *err;
+            c->mux_reqs = hreq_parse(c->request, c->length, cfg.h2c ? "http" : "https", cfg.authority, &err);
+            if (!c->mux_reqs) {
+                static volatile int reported = 0;
+                if (__sync_bool_compare_and_swap(&reported, 0, 1)) {
+                    fprintf(stderr, "request() result cannot be sent over HTTP/2: %s\n", err);
+                }
+                return NULL;
+            }
+        }
+        set = c->mux_reqs;
+    }
+    s->ts = NULL;
+    if (target_count) {   // --targets: the next of this connection's origin, one per stream
+        target_origin *o = &origins[c->origin];
+        uint64_t pos = thread->tnext[c->origin];
+        thread->tnext[c->origin] = (pos + 1) % o->count;
+        uint64_t k = o->list[pos];
+        if (!thread->mux_targets) thread->mux_targets = zcalloc(target_count * sizeof(hreq_set *));
+        if (!thread->mux_targets[k]) {   // converted once per thread, on first use
+            const char *err;
+            hreq_set *t = hreq_parse(targets[k].request, targets[k].length,
+                                     targets[k].tls ? "https" : "http", cfg.authority, &err);
+            if (!t) {
+                fprintf(stderr, "target %"PRIu64" cannot be sent over HTTP/2: %s\n", k + 1, err);
+                exit(1);
+            }
+            thread->mux_targets[k] = t;   // the cache holds one reference
+        }
+        set = thread->mux_targets[k];
+        s->ts = &thread->tstats[k];
+    }
+    s->r = &set->r[c->mux_next++ % set->n];
+    s->req = set;
+    set->refs++;
+    return s;
+}
+
+static int mux_timer(aeEventLoop *loop, long long id, void *data) {
+    connection *c = data;
+    if (c->mux_timer_id == id) c->mux_timer_id = -1;
+    if (c->connected && c->mux) mux_settle(c);
+    return AE_NOMORE;
+}
+
+static void mux_arm(connection *c, uint64_t us) {
+    uint64_t at = time_us() + us;
+    if (c->mux_timer_id >= 0 && c->mux_timer_at <= at) return;   // an earlier one is armed
+    c->mux_timer_at = at;
+    c->mux_timer_id = aeCreateTimeEventUs(c->thread->loop, us, mux_timer, c, NULL);
+}
+
+// Start requests while streams are free and (-R) due.
+static void mux_pump(connection *c) {
+    thread *thread = c->thread;
+    if (c->goaway || !c->active || stop) return;
+    uint64_t limit = mux_limit(c);
+    while (c->inflight < limit) {
+        if (cfg.no_keepalive && c->mux_sent) return;   // one request per connection
+        uint64_t wait = usec_to_next_send(c);
+        if (wait) {
+            mux_arm(c, wait);
+            return;
+        }
+        if (cfg.delay && !c->delayed) {
+            uint64_t msec = script_delay(thread->L);
+            if (msec > 0) {
+                c->delayed = true;
+                mux_arm(c, msec * 1000);
+                return;
+            }
+        }
+        c->delayed = false;
+
+        stream *s = c->streams;
+        while (s->id >= 0) s++;   // inflight < limit <= cfg.streams: one is free
+        if (!mux_take_request(c, s)) {   // a malformed request() result: try again later
+            thread->errors.write++;
+            mux_arm(c, CONNECT_RETRY_MS * 1000);
+            return;
+        }
+        uint64_t now = time_us();
+        s->start    = now;
+        s->status   = 0;
+        s->reset    = s->interim = false;
+        s->body_off = 0;
+        if (cfg.rate) {   // the P16 rule, per stream: see socket_writeable
+            uint64_t k = c->complete + c->inflight;
+            uint64_t expected = cfg.stages.count ? stage_due(c, k) : c->thread_start + k / c->throughput;
+            s->corrected_start = c->idle_since <= expected ? now : expected;
+        }
+        int64_t id = h2_submit(c, s);
+        if (id < 0) {
+            mux_release(c, s);
+            thread->errors.write++;
+            mux_arm(c, CONNECT_RETRY_MS * 1000);
+            return;
+        }
+        s->id = id;
+        c->inflight++;
+        c->mux_sent++;
+        c->has_pending  = true;
+        c->latest_write = now;
+    }
+}
+
+// Write what the session has to send; false: the connection failed (and was replaced).
+static bool mux_flush(connection *c) {
+    thread *thread = c->thread;
+    for (;;) {
+        if (c->out_off == c->out_len) {
+            c->out_off = c->out_len = 0;
+            while (c->out_len < MUX_OUT_BATCH) {
+                const uint8_t *data;
+                ssize_t n = h2_pull(c, &data);
+                if (n < 0) goto error;
+                if (n == 0) break;
+                if (c->out_len + n > c->out_cap) {
+                    c->out_cap = MAX(c->out_cap * 2, c->out_len + n);
+                    c->out = zrealloc(c->out, c->out_cap);
+                }
+                memcpy(c->out + c->out_len, data, n);
+                c->out_len += n;
+            }
+            if (!c->out_len) {
+                if (aeGetFileEvents(thread->loop, c->fd) & AE_WRITABLE) aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE);
+                return true;
+            }
+        }
+        size_t n;
+        switch (SOCK(c)->write(c, c->out + c->out_off, c->out_len - c->out_off, &n)) {
+            case OK:    c->out_off += n; break;
+            case ERROR: goto error;
+            case RETRY:
+                if (!(aeGetFileEvents(thread->loop, c->fd) & AE_WRITABLE)) {
+                    aeCreateFileEvent(thread->loop, c->fd, AE_WRITABLE, mux_writeable, c);
+                }
+                return true;
+        }
+    }
+
+  error:
+    thread->errors.write++;
+    reconnect_socket(thread, c);
+    return false;
+}
+
+static void mux_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
+    mux_flush(data);
+}
+
+// After the session ran (bytes in, a timer): close, reconnect, or send more.
+static void mux_settle(connection *c) {
+    thread *thread = c->thread;
+    if (!c->inflight) {
+        if (!c->active) {   // a --stages ramp is closing this connection
+            close_connection(thread, c);
+            return;
+        }
+        if (c->goaway || h2_done(c) || (cfg.no_keepalive && c->mux_sent)) {
+            thread->reconnects++;
+            reconnect_socket(thread, c);
+            return;
+        }
+    }
+    mux_pump(c);
+    mux_flush(c);
+}
+
+static void mux_readable(aeEventLoop *loop, int fd, void *data, int mask) {
+    connection *c = data;
+    size_t n;
+
+    do {
+        switch (SOCK(c)->read(c, &n)) {
+            case OK:    break;
+            case ERROR: goto error;
+            case RETRY: goto settle;
+        }
+        if (n == 0) {
+            // Nothing in flight: the server closed an idle connection (or one it
+            // sent GOAWAY on). Reconnect; not an error. Otherwise requests died.
+            if (!c->inflight) {
+                c->thread->reconnects++;
+                reconnect_socket(c->thread, c);
+                return;
+            }
+            goto error;
+        }
+        c->thread->bytes += n;
+        if (h2_recv(c, c->buf, n)) goto error;   // protocol error: the session is dead
+    } while (n == RECVBUF && SOCK(c)->readable(c) > 0);
+
+  settle:
+    mux_settle(c);
+    return;
+
+  error:
+    c->thread->errors.read++;
+    reconnect_socket(c->thread, c);
+}
+
+// From the protocol glue, also while it runs: count, free the slot, never close.
+void mux_stream_closed(connection *c, stream *s, int how) {
+    thread *thread = c->thread;
+    uint64_t now = time_us();
+    bool full = c->inflight >= mux_limit(c);
+
+    if (how == MUX_DONE) {
+        int stage_now;
+        bool last;
+        if (count_response(c, s->status, mux_want_headers ? &s->headers : NULL, &s->body, s->ts,
+                           now, &stage_now, &last)) {
+            record_latency(thread, now, cfg.rate ? s->corrected_start : s->start, s->start, stage_now, s->ts);
+            if (last) last_response(thread);
+        }
+    } else if (how == MUX_RESET || how == MUX_ERROR) {
+        if (how == MUX_RESET) thread->errors.reset++;
+        else                  thread->errors.read++;
+        if (s->ts) {
+            if (how == MUX_RESET) s->ts->errors.reset++;
+            else                  s->ts->errors.read++;
+        }
+        if (cfg.bailout) report_errors(thread);
+    }   // MUX_REFUSED: never processed; its place in the schedule is taken again
+
+    mux_release(c, s);
+    c->inflight--;
+    c->has_pending = c->inflight > 0;
+    if (full) c->idle_since = now;   // a stream became free
+}
+
+// GOAWAY: finish the streams the server accepted, then reconnect. An error
+// code (not NO_ERROR) means the server failed the connection: a read error.
+void mux_goaway(connection *c, bool error) {
+    c->goaway = true;
+    if (error) c->thread->errors.read++;
+}
+
 static uint64_t time_us() {
     // Monotonic: immune to NTP/wall-clock steps during a run.
 #ifdef _WIN32
@@ -1468,6 +1832,8 @@ static struct option longopts[] = {
     { "source-ip",      required_argument, NULL, OPT_SOURCE_IP },
     { "interval-out",   required_argument, NULL, OPT_INTERVAL_OUT },
     { "interval",       required_argument, NULL, OPT_INTERVAL },
+    { "http2",          no_argument,       NULL, OPT_HTTP2 },
+    { "h2c",            no_argument,       NULL, OPT_H2C },
     { NULL,             0,                 NULL,  0  }
 };
 
@@ -1638,6 +2004,12 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
                     return -1;
                 }
                 break;
+            case OPT_HTTP2:
+                cfg->http2 = true;
+                break;
+            case OPT_H2C:
+                cfg->http2 = cfg->h2c = true;
+                break;
             case 'm':
                 cfg->method = optarg;
                 break;
@@ -1708,6 +2080,15 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
     if (!script_parse_url(target_url, parts)) {
         fprintf(stderr, "invalid URL: %s\n", target_url);
         return -1;
+    }
+    if (cfg->http2) {
+        bool https = parts->field_data[UF_SCHEMA].len == 5;   // "https" (vs "http")
+        if (cfg->h2c == https) {
+            fprintf(stderr, cfg->h2c ? "--h2c is cleartext: use --http2 for an https:// URL\n"
+                                     : "--http2 needs an https:// URL: use --h2c for cleartext HTTP/2\n");
+            return -1;
+        }
+        cfg->streams = MAX(cfg->pipeline, 1);
     }
 
     if (!cfg->connections || cfg->connections < cfg->threads) {
@@ -1850,10 +2231,10 @@ static void json_latency(FILE *out, const char *name, struct hdr_histogram *h) {
 }
 
 static void json_errors(FILE *out, const errors *e) {
-    uint64_t total = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
+    uint64_t total = (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch + e->reset;
     fprintf(out, "\"errors\":{\"total\":%"PRIu64",\"connect\":%u,\"read\":%u,\"write\":%u"
-                 ",\"timeout\":%u,\"status\":%u,\"mismatch\":%u}",
-            total, e->connect, e->read, e->write, e->timeout, e->status, e->mismatch);
+                 ",\"timeout\":%u,\"status\":%u,\"mismatch\":%u,\"reset\":%u}",
+            total, e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, e->reset);
 }
 
 static void json_status_codes(FILE *out, const uint64_t *status_codes) {
@@ -1883,6 +2264,7 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     fprintf(out, ",\"pipeline\":%"PRIu64",\"warmup_s\":%"PRIu64",\"requests_limit\":%"PRIu64
                  ",\"bailout\":%"PRIu64",\"stopped_by\":\"%s\"",
             cfg.pipeline, cfg.warmup, cfg.requests, cfg.bailout, stop_names[stopped_by]);
+    fprintf(out, ",\"protocol\":\"%s\"", cfg.h2c ? "h2c" : cfg.http2 ? "h2" : "http/1.1");
     fprintf(out, ",\"runtime_us\":%"PRIu64",\"requests\":%"PRIu64",\"bytes\":%"PRIu64
                  ",\"requests_per_sec\":%.2f,\"bytes_per_sec\":%.2f",
             runtime_us, complete, bytes,
@@ -2402,7 +2784,7 @@ static void progress_loop(thread *threads) {
         for (uint64_t i = 0; i < cfg.threads; i++) {
             errors *e = &threads[i].errors;
             req += threads[i].complete;
-            err += (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
+            err += (uint64_t) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch + e->reset;
         }
         if (req < last_req) last_req = 0; // counters reset when warmup ended
 
@@ -2435,10 +2817,10 @@ static int write_hist(const char *path, const char *url, hist_meta *m, uint64_t 
     errors *e = &m->errors;
     fprintf(f, "wperfk-hist 1\nurl %s\nrate %"PRIu64"\nthreads %"PRIu64"\nconnections %"PRIu64"\n"
                "runtime_us %"PRIu64"\nrequests %"PRIu64"\nbytes %"PRIu64"\n"
-               "errors %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\nreconnects %"PRIu64"\n"
+               "errors %u %u %u %u %u %u %u\nschedule_lag_max_us %"PRIu64"\nreconnects %"PRIu64"\n"
                "scheduled %.0f\n",
             url, m->rate, m->threads, m->connections, m->runtime_us, m->requests, m->bytes,
-            e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, m->lag_max_us,
+            e->connect, e->read, e->write, e->timeout, e->status, e->mismatch, e->reset, m->lag_max_us,
             m->reconnects, m->scheduled);
     for (int s = 0; s < 600; s++) {
         if (codes[s]) fprintf(f, "status %d %"PRIu64"\n", s, codes[s]);
@@ -2551,8 +2933,8 @@ static int merge_main(int argc, char **argv) {
             else if (sscanf(line, "schedule_lag_max_us %"SCNu64, &m.lag_max_us) == 1) ;
             else if (sscanf(line, "reconnects %"SCNu64, &m.reconnects) == 1) ;
             else if (sscanf(line, "scheduled %lf", &m.scheduled) == 1) ;
-            else if (sscanf(line, "errors %u %u %u %u %u %u", &e->connect, &e->read, &e->write,
-                            &e->timeout, &e->status, &e->mismatch) == 6) ;
+            else if (sscanf(line, "errors %u %u %u %u %u %u %u", &e->connect, &e->read, &e->write,
+                            &e->timeout, &e->status, &e->mismatch, &e->reset) >= 6) ;   // no reset before P22
             else if (sscanf(line, "status %d %"SCNu64, &code, &count) == 2 && code > 0 && code < 600)
                 codes[code] += count;
             else if (!strncmp(line, "hist latency ", 13))
@@ -2582,6 +2964,7 @@ static int merge_main(int argc, char **argv) {
         total.errors.timeout  += e->timeout;
         total.errors.status   += e->status;
         total.errors.mismatch += e->mismatch;
+        total.errors.reset    += e->reset;
     }
 
     // Every node's rate counts only when every node ran with -R.
@@ -2622,9 +3005,11 @@ static int merge_main(int argc, char **argv) {
     printf("  %"PRIu64" requests in %s, %sB read\n", total.requests,
            format_time_us(total.runtime_us), format_binary(total.bytes));
     errors *e = &total.errors;
-    if (e->connect || e->read || e->write || e->timeout) {
-        printf("  Socket errors: connect %u, read %u, write %u, timeout %u\n",
+    if (e->connect || e->read || e->write || e->timeout || e->reset) {
+        printf("  Socket errors: connect %u, read %u, write %u, timeout %u",
                e->connect, e->read, e->write, e->timeout);
+        if (e->reset) printf(", reset %u", e->reset);
+        printf("\n");
     }
     print_conn_report(&cr, true);
     if (e->status)   printf("  Non-2xx or 3xx responses: %u\n", e->status);
@@ -2924,6 +3309,7 @@ static char *render_metrics(size_t *len) {
         e.timeout  += t->errors.timeout;
         e.status   += t->errors.status;
         e.mismatch += t->errors.mismatch;
+        e.reset    += t->errors.reset;
         for (int s = 0; s < 600; s++) codes[s] += t->status_codes[s];
         hist_add_live(h, t->latency_histogram);
     }
@@ -2947,9 +3333,9 @@ static char *render_metrics(size_t *len) {
     aprintf(&out, "# HELP wperfk_bytes_total Bytes read.\n# TYPE wperfk_bytes_total counter\n"
                   "wperfk_bytes_total %"PRIu64"\n", bytes);
     aprintf(&out, "# HELP wperfk_errors_total Errors by type.\n# TYPE wperfk_errors_total counter\n");
-    const char *names[] = { "connect", "read", "write", "timeout", "status", "mismatch" };
-    uint32_t vals[] = { e.connect, e.read, e.write, e.timeout, e.status, e.mismatch };
-    for (int i = 0; i < 6; i++) aprintf(&out, "wperfk_errors_total{type=\"%s\"} %u\n", names[i], vals[i]);
+    const char *names[] = { "connect", "read", "write", "timeout", "status", "mismatch", "reset" };
+    uint32_t vals[] = { e.connect, e.read, e.write, e.timeout, e.status, e.mismatch, e.reset };
+    for (int i = 0; i < 7; i++) aprintf(&out, "wperfk_errors_total{type=\"%s\"} %u\n", names[i], vals[i]);
     aprintf(&out, "# HELP wperfk_responses_total Responses by status code.\n# TYPE wperfk_responses_total counter\n");
     for (int s = 0; s < 600; s++) {
         if (codes[s]) aprintf(&out, "wperfk_responses_total{code=\"%d\"} %"PRIu64"\n", s, codes[s]);

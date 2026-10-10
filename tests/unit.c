@@ -656,6 +656,89 @@ static void test_origin_split(void) {
     CHECK((seq[1] | seq[3] | seq[5]) == 1 && !(seq[1] & seq[3] & seq[5]));
 }
 
+// P22: HTTP/1.1 request text -> HTTP/2 fields.
+static const hreq_field *field(const hreq *r, const char *name) {
+    for (size_t i = 0; i < r->nfields; i++) {
+        if (r->fields[i].namelen == strlen(name) && !memcmp(r->fields[i].name, name, r->fields[i].namelen)) return &r->fields[i];
+    }
+    return NULL;
+}
+
+static bool field_is(const hreq *r, const char *name, const char *value) {
+    const hreq_field *f = field(r, name);
+    return f && f->valuelen == strlen(value) && !memcmp(f->value, value, f->valuelen);
+}
+
+static hreq_set *h2req(const char *text, const char **err) {
+    return hreq_parse(text, strlen(text), "https", "def.test:8443", err);
+}
+
+static void test_hreq(void) {
+    const char *err;
+    hreq_set *s = h2req("GET /a?b=1 HTTP/1.1\r\nHost: api.test\r\nX-Up: V  \r\nConnection: keep-alive\r\n"
+                        "Keep-Alive: 5\r\nUpgrade: h2c\r\nTE: gzip\r\nProxy-Connection: x\r\n\r\n", &err);
+    CHECK(s && s->n == 1 && !err);
+    if (s) {
+        hreq *r = &s->r[0];
+        CHECK(r->nfields == 5);   // 4 pseudo-headers + x-up
+        CHECK(r->fields[0].name[0] == ':' && r->fields[3].name[0] == ':');   // pseudo-headers first
+        CHECK(field_is(r, ":method", "GET") && field_is(r, ":scheme", "https"));
+        CHECK(field_is(r, ":authority", "api.test") && field_is(r, ":path", "/a?b=1"));
+        CHECK(field_is(r, "x-up", "V"));   // lowercased name, trailing space trimmed
+        CHECK(!field(r, "host") && !field(r, "connection") && !field(r, "keep-alive") &&
+              !field(r, "upgrade") && !field(r, "te") && !field(r, "proxy-connection"));
+        CHECK(!r->body && !r->body_len);
+        hreq_unref(s);
+    }
+    // body, pipelined requests, te: trailers (gRPC) kept, default authority
+    s = h2req("POST /p HTTP/1.1\r\nContent-Length: 5\r\nTE: trailers\r\n\r\nhello"
+              "PUT /q HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n", &err);
+    CHECK(s && s->n == 2);
+    if (s) {
+        CHECK(field_is(&s->r[0], ":authority", "def.test:8443") && field_is(&s->r[0], "te", "trailers"));
+        CHECK(field_is(&s->r[0], "content-length", "5"));
+        CHECK(s->r[0].body_len == 5 && !memcmp(s->r[0].body, "hello", 5));
+        CHECK(field_is(&s->r[1], ":method", "PUT") && !field(&s->r[1], "transfer-encoding"));
+        CHECK(s->r[1].body_len == 5 && !memcmp(s->r[1].body, "abcde", 5));   // de-chunked
+        hreq_unref(s);
+    }
+    // absolute-form target: authority and path from the URL; Connection: close is dropped
+    s = h2req("GET http://abs.test:81/x/y HTTP/1.1\r\nHost: other\r\nConnection: close\r\n\r\n"
+              "GET http://abs.test HTTP/1.1\r\n\r\n", &err);
+    CHECK(s && s->n == 2);
+    if (s) {
+        CHECK(field_is(&s->r[0], ":authority", "abs.test:81") && field_is(&s->r[0], ":path", "/x/y"));
+        CHECK(field_is(&s->r[1], ":authority", "abs.test") && field_is(&s->r[1], ":path", "/"));
+        hreq_unref(s);
+    }
+    // wrk.format() output, as request() and the static request produce it
+    char *headers[] = { "X-A: 1", NULL };
+    script_request_defaults("POST", "body", 4, 1);
+    lua_State *L = script_create(NULL, "http://fmt.test:8080/path", headers);
+    (void) luaL_dostring(L, "wrk.init({}) return wrk.format()");
+    size_t len;
+    const char *text = lua_tolstring(L, -1, &len);
+    s = hreq_parse(text, len, "http", "x", &err);
+    CHECK(s && s->n == 1);
+    if (s) {
+        CHECK(field_is(&s->r[0], ":authority", "fmt.test:8080") && field_is(&s->r[0], ":path", "/path"));
+        CHECK(field_is(&s->r[0], "x-a", "1") && s->r[0].body_len == 4);
+        hreq_unref(s);
+    }
+    lua_close(L);
+    script_request_defaults(NULL, NULL, 0, 0);
+    // malformed
+    const char *bad[] = { "", "GET / HTTP/1.1\r\nHost: a\r\n", "GET / HTTP/1.1\r\nContent-Length: 9\r\n\r\nabc",
+                          "BREW / HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nBad Header: x\r\n\r\n",
+                          "GET / HTTP/1.1\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+                          "CONNECT a:443 HTTP/1.1\r\n\r\n", NULL };
+    for (const char **b = bad; *b; b++) {
+        s = h2req(*b, &err);
+        if (s) printf("accepted bad request '%s'\n", *b);
+        CHECK(!s && err);
+    }
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
     test_scan_rate();
@@ -665,6 +748,7 @@ int main(int argc, char **argv) {
     test_thresholds();
     test_rate_report();
     test_stages();
+    test_hreq();
     test_hist_files(dir);
     test_merge_repeat(dir);
     test_intervals(dir);

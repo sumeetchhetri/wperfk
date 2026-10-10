@@ -93,7 +93,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 | P19 ✅ | Per-interval output | Δ170/171 live view and exporters, with exact maths | `--interval-out FILE` (or `-` for stderr), `--interval T` (default 1s, ≥ 100ms): one JSON line per interval, written as it ends: `interval` (index from the run origin, after `--warmup`), `start_us`, `end_us`, `nodes`, `stage` (or `null`), `requests`, `bytes`, `errors{…}`, `status_codes{…}`, `latency{min…p99_999, hist{lowest, highest, sigfigs, count, counts[[index, count]…]}}`, and in rate mode `latency_uncorrected` in the same shape. `wperfk merge --intervals a.jsonl b.jsonl` adds lines with the same index (same format, `nodes` = lines merged) |
 | P20 ✅ | Per-target stats | Per-endpoint SLOs (Δ169 "per endpoint") and reports | `--json` `targets[]` (`null` without `--targets`), in file order: `method`, `url`, `requests`, `errors.{total, read, write, timeout, status, mismatch}`, `latency.{…}` (same keys as `latency`, CO-corrected with `-R`, 1% resolution; `null` for targets past a 256 MB histogram cap). Not in `--hist-out`/`merge` |
 | P21 ✅ | Several origins per targets file | Flows that touch API, auth and CDN hosts | No new flag: a targets file may mix origins (http and https). Each connection serves one origin; connections are split by targets per origin (≥ 1 each, so `-c` ≥ origins). `--resolve` is repeatable (one per host:port). `--json` `origins[{origin, targets, connections}]` (`null` without `--targets`). `--unix-socket` allows one origin |
-| P22 | HTTP/2 (h2, h2c) | APIs behind ALB, Envoy or a CDN; gRPC load (see 4.8) | `--http2` / `--h2c`; `-p` becomes max concurrent streams |
+| P22 ✅ | HTTP/2 (h2, h2c) | APIs behind ALB, Envoy or a CDN; gRPC load (see 4.8) | `--http2` (https, ALPN `h2`; no h2 from the server = exit 1, no fallback) / `--h2c` (http, prior knowledge); `-p N` = max concurrent streams per connection (default 1, capped by the server's SETTINGS). Every request source works. `--json`: `protocol` (`http/1.1`, `h2`, `h2c`), `errors.reset` (streams reset by the server); GOAWAY = `reconnects`. Lua `response()` headers are lowercase and include trailers |
 | P23 | HTTP/3 | CDN / edge endpoints | `--http3` |
 
 ## 4. GATF work items
@@ -141,7 +141,7 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 
 ### 4.8 gRPC, GraphQL, WebSocket, SSE (G14, G15, Δ164–166)
 - These are GATF steps. GraphQL is plain HTTP POST, so it can be load-tested with wperfk today (`--targets` or `--body-file`).
-- gRPC load after P22: frame the protobuf body as a gRPC message, send it over `--http2` with `content-type: application/grpc` and a `te: trailers` header, and check `grpc-status` in Lua. Until then, use a gRPC-native load tool.
+- gRPC (unary) load since P22: GATF does the gRPC framing, wperfk sends bytes. Each request body is one gRPC message: a 1-byte compressed flag (0), a 4-byte big-endian length, then the protobuf bytes; write it to a `--body-file` (or build it in Lua `request()` / one per target with `--targets`). Send it with `--http2` (or `--h2c`), `-m POST`, the method path (`/pkg.Service/Method`), `-H 'content-type: application/grpc'` and `-H 'te: trailers'`. gRPC errors arrive as HTTP 200 with a `grpc-status` trailer, so check `headers["grpc-status"] == "0"` in Lua `response()` (wperfk's `--expect-status` only sees the HTTP status). Streaming RPCs are out of scope.
 - WebSocket and SSE load stay with GATF or a dedicated tool; wperfk won't add them.
 
 ### 4.9 Reproducibility and config (G16)

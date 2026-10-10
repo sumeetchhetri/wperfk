@@ -435,6 +435,83 @@ for bad in "-t1 -c1"; do
   "$BIN" $bad -d1s --resolve wperfk.invalid:$HTTPS:127.0.0.1 --targets "$tmp/mo.txt" >/dev/null 2>&1; rc=$?
   if [ $rc -eq 1 ]; then echo "ok   origins-invalid $bad"; else echo "FAIL origins-invalid $bad rc=$rc"; fail=1; fi
 done
+# P22: HTTP/2. h2server.py needs the Python h2 module (pip install h2).
+if $PY -c "import h2" 2>/dev/null; then
+  H2C=$((18085+OFF)); H2S=$((18446+OFF)); H2MAX=$((18086+OFF)); H2ALPN=$((18447+OFF))
+  $PY tests/h2server.py $H2C </dev/null >/dev/null 2>&1 & q1=$!
+  $PY tests/h2server.py $H2S "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & q2=$!
+  WPK_H2_MAX=4 $PY tests/h2server.py $H2MAX </dev/null >/dev/null 2>&1 & q3=$!
+  WPK_ALPN=http/1.1 $PY tests/h2server.py $H2ALPN "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & q4=$!
+  sleep 1.5
+  C=http://127.0.0.1:$H2C; S=https://localhost:$H2S
+  h2hits() { $PY -c "import json,sys,socket;import h2.connection as c;s=socket.create_connection(('127.0.0.1',$1));h=c.H2Connection();h.initiate_connection();h.send_headers(1,[(':method','GET'),(':path','/__$2'),(':scheme','http'),(':authority','x')],end_stream=True);s.sendall(h.data_to_send());b=b''
+import h2.events as e
+while True:
+  d=s.recv(65536)
+  if not d: break
+  done=False
+  for ev in h.receive_data(d):
+    if isinstance(ev,e.DataReceived): b+=ev.data
+    if isinstance(ev,e.StreamEnded): done=True
+  s.sendall(h.data_to_send())
+  if done: break
+print(b.decode() or '{}')"; }
+  ok200="d['errors']['total']==0 and set(d['status_codes'])=={'200'} and d['requests']>0"
+  expect h2c-closed       "d['protocol']=='h2c' and $ok200"                      -t1 -c2 -d1s --h2c $C/
+  expect h2c-rate         "$ok200 and d['rate_achieved_pct']>=90"                -t1 -c2 -d2s -R200 --h2c $C/
+  expect h2-tls-closed    "d['protocol']=='h2' and $ok200 and d['tls_handshakes']==2" -t1 -c2 -d1s --http2 $S/
+  expect h2-tls-rate      "$ok200 and d['rate_achieved_pct']>=90"                -t1 -c2 -d2s -R200 -p 4 --http2 $S/
+  h2hits $H2C reset >/dev/null
+  # -p 8: 8 streams in flight per connection (50 ms responses: ~2 x 8 / 50 ms = 320 req/s)
+  expect h2c-streams      "$ok200 and d['pipeline']==8 and d['requests']>150"    -t1 -c2 -d1s -p 8 --h2c $C/slow
+  if h2hits $H2C hits | $PY -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get('max_streams')==8 else 1)"
+  then echo "ok   h2c-streams-concurrent"; else echo "FAIL h2c-streams-concurrent"; h2hits $H2C hits; fail=1; fi
+  # the server allows 4 (SETTINGS_MAX_CONCURRENT_STREAMS): never more, and no refused streams
+  expect h2c-max-streams  "$ok200 and d['requests']>50"                          -t1 -c1 -d1s -p 8 --h2c http://127.0.0.1:$H2MAX/slow
+  if h2hits $H2MAX hits | $PY -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get('max_streams')==4 else 1)"
+  then echo "ok   h2c-max-streams-respected"; else echo "FAIL h2c-max-streams-respected"; h2hits $H2MAX hits; fail=1; fi
+  printf 'GET %s/t-get\n\nPOST %s/expect-post\nX-Test: 1\n@%s\n' $C $C "$(native "$tmp/tbody")" > "$tmp/h2targets.txt"
+  h2hits $H2C reset >/dev/null
+  expect h2c-targets      "$ok200"                                               -t1 -c2 -d1s -p 4 --h2c --targets "$tmp/h2targets.txt"
+  if h2hits $H2C hits | $PY -c "import json,sys; h=json.load(sys.stdin); a,b=h.get('GET /t-get',0),h.get('POST /expect-post',0); sys.exit(0 if a>0 and b>0 and abs(a-b)<=8 else 1)"
+  then echo "ok   h2c-targets-round-robin"; else echo "FAIL h2c-targets-round-robin"; h2hits $H2C hits; fail=1; fi
+  expect h2-cli-request   "$ok200" -t1 -c2 -d1s --http2 -m POST --body-file "$tmp/body" -H "X-Test: 1" -H "Connection: keep-alive" $S/expect-post
+  expect h2c-dynamic      "d['errors']['total']==0 and d['requests']>20 and set(d['status_codes'])<={'200','204'}" -t1 -c2 -d1s -p 4 -s scripts/counter.lua --h2c $C/
+  cat > "$tmp/h2resp.lua" <<'LUA'
+local n = 0
+response = function(status, headers, body)   -- gRPC-style: grpc-status arrives as a trailer
+  if status == 200 and headers["grpc-status"] == "0" and headers["content-type"] == "application/json" and #body == 5 then n = n + 1 end
+  if n == 3 then io.stderr:write("H2_RESPONSE_OK\n") end
+end
+LUA
+  expect h2c-lua-response "$ok200" -t1 -c2 -d1s -p 4 -s "$tmp/h2resp.lua" --h2c $C/trailers
+  grep -q H2_RESPONSE_OK "$tmp/err" || { echo "FAIL h2c-lua-response (trailers)"; cat "$tmp/err"; fail=1; }
+  expect h2c-expect-status "rc==3 and d['errors']['mismatch']==d['requests']>0" -t1 -c2 -d1s -p 2 --h2c --expect-status 204 $C/
+  expect h2-expect-body   "rc==0 and $ok200"                         -t1 -c2 -d1s -p 2 --http2 --expect-body token $S/
+  expect h2c-requests     "d['requests']==50 and d['stopped_by']=='requests'" -t2 -c4 -n 50 -p 8 --h2c $C/
+  # GOAWAY after every response: reconnects, not errors (streams above its last id were never processed)
+  expect h2c-goaway       "$ok200 and d['reconnects']>=d['requests']-2" -t1 -c2 -d1s -p 8 --h2c $C/goaway
+  # RST_STREAM: errors.reset, not read errors
+  expect h2c-rst          "d['requests']==0 and d['errors']['reset']>0 and d['errors']['read']==0" -t1 -c2 -d1s --h2c $C/rst
+  expect h2c-no-keepalive "$ok200 and d['reconnects']>=d['requests']-2 and d['connections_opened']>=d['requests']" -t1 -c2 -d1s --no-keepalive --h2c $C/
+  expect h2c-timeout      "d['errors']['timeout']>0" -t1 -c1 -d3s -p 2 --timeout 1s --h2c $C/hang
+  # coordinated omission over h2: one stream (-p 1), the response freezes once for 1 s
+  h2hits $H2C reset >/dev/null
+  expect h2c-co-corrected "d['latency']['p99']>=800000 and d['latency']['p90']>=300000 and d['latency_uncorrected']['p99']<300000" \
+         -t1 -c1 -d4s -R100 --h2c $C/stall
+  expect h2c-stages-rate  "[s['requests'] for s in d['stages']]==[50,100,0,200] and d['errors']['total']==0" \
+         -t1 -c4 -p 2 --h2c --stages 1s:100,1s:100,0s:200,1s:200 $C/
+  "$BIN" -t1 -c1 -d1s --http2 https://localhost:$H2ALPN/ >"$tmp/alpn.log" 2>&1; rc=$?
+  if [ $rc -eq 1 ] && grep -q "did not select HTTP/2" "$tmp/alpn.log"; then echo "ok   h2-alpn-refused"
+  else echo "FAIL h2-alpn-refused rc=$rc"; cat "$tmp/alpn.log"; fail=1; fi
+  for bad in "--http2 $C/" "--h2c $S/"; do
+    "$BIN" -t1 -c2 -d1s $bad >/dev/null 2>&1; rc=$?
+    if [ $rc -eq 1 ]; then echo "ok   h2-invalid $bad"; else echo "FAIL h2-invalid $bad rc=$rc"; fail=1; fi
+  done
+  kill $q1 $q2 $q3 $q4 2>/dev/null
+else
+  echo "skip http2 (Python module h2 missing: pip install h2)"
+fi
 
 PROM=$((18990+OFF))
 "$BIN" -t1 -c2 -d3s --prometheus 127.0.0.1:$PROM $B >/dev/null 2>&1 & pp=$!

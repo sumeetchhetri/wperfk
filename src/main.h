@@ -46,6 +46,10 @@ static int check_timeouts(aeEventLoop *, long long, void *);
 static void socket_connected(aeEventLoop *, int, void *, int);
 static void socket_writeable(aeEventLoop *, int, void *, int);
 static void socket_readable(aeEventLoop *, int, void *, int);
+static void mux_readable(aeEventLoop *, int, void *, int);
+static void mux_writeable(aeEventLoop *, int, void *, int);
+static void mux_settle(connection *);
+static void mux_release(connection *, stream *);
 
 static int response_begin(llhttp_t *);
 static int response_complete(llhttp_t *);

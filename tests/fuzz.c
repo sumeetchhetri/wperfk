@@ -5,12 +5,14 @@
 //   hist       --hist-out files read by `wperfk merge`
 //   targets    --targets files: vegeta format and HAR (the Lua parsers)
 //   intervals  --interval-out files read by `wperfk merge --intervals`
+//   hreq       HTTP/1.1 request text converted for HTTP/2 (request(), targets)
 
 #define FUZZ_threshold 1
 #define FUZZ_args      2
 #define FUZZ_hist      3
 #define FUZZ_targets   4
 #define FUZZ_intervals 5
+#define FUZZ_hreq      6
 
 #define main wperfk_main
 #include "../src/wrk.c"
@@ -19,6 +21,7 @@
 #include "../src/units.c"
 #include "../src/stages.c"
 #include "../src/intervals.c"
+#include "../src/hreq.c"
 
 static char *cstr(const uint8_t *data, size_t size) {
     char *s = malloc(size + 1);
@@ -108,8 +111,33 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     write_input(data, size);   // as two nodes' files: the merge reads them in step
     char *argv[] = { "merge", "--intervals", path, path, NULL };
     merge_main(4, argv);
+#elif FUZZ_TARGET == FUZZ_hreq
+    const char *err;
+    hreq_set *set = hreq_parse((const char *) data, size, "https", "fuzz.test", &err);
+    if (set) {   // every field and body inside the allocation; HTTP/2 rules hold
+        if (!set->n) __builtin_trap();
+        for (size_t i = 0; i < set->n; i++) {
+            hreq *r = &set->r[i];
+            if (r->nfields < 4 || strncmp(r->fields[0].name, ":method", 7) || strncmp(r->fields[3].name, ":path", 5) ||
+                !r->fields[3].valuelen || (r->body_len && !r->body)) __builtin_trap();
+            volatile char sink = 0;
+            for (size_t k = 0; k < r->nfields; k++) {
+                const hreq_field *f = &r->fields[k];
+                for (size_t b = 0; b < f->namelen; b++) {
+                    sink ^= f->name[b];
+                    if (k >= 4 && (f->name[b] == ':' || isupper((unsigned char) f->name[b]))) __builtin_trap();
+                }
+                for (size_t b = 0; b < f->valuelen; b++) sink ^= f->value[b];
+                if (k >= 4 && hop_by_hop(f->name, f->namelen, f->value, f->valuelen)) __builtin_trap();
+            }
+            for (size_t b = 0; b < r->body_len; b++) sink ^= r->body[b];
+        }
+        hreq_unref(set);
+    } else if (!err) {
+        __builtin_trap();
+    }
 #else
-#error "set -DFUZZ_TARGET=FUZZ_<threshold|args|hist|targets|intervals>"
+#error "set -DFUZZ_TARGET=FUZZ_<threshold|args|hist|targets|intervals|hreq>"
 #endif
     return 0;
 }

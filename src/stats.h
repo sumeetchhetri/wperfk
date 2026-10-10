@@ -17,6 +17,7 @@ typedef struct {
     uint32_t status;
     uint32_t timeout;
     uint32_t mismatch;
+    uint32_t reset;      // HTTP/2: streams the server reset (RST_STREAM)
 } errors;
 
 typedef struct {

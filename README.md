@@ -94,7 +94,7 @@ This is our reading of the licences, not legal advice. If any upstream author se
 
 - **Per-request result logs** (vegeta's gob/CSV stream): these cost memory and I/O at high rates. We keep HdrHistograms, which are fixed-size and exactly mergeable.
 - **Programmatic JS/Go library APIs:** out of scope. Lua is our extension point.
-- **HTTP/2 and HTTP/3:** not in v1. It is a large change to the connection engine and will be revisited after v1.
+- **HTTP/3:** planned (P23). HTTP/2 is in since P22.
 
 ## Design
 
@@ -157,7 +157,9 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 |---|---|
 | `-t -c -d -s -H -L/--latency -U -B --timeout` | Same as wrk / wrk2 |
 | `-R, --rate <N>` | Constant rate: `2000`, `50/1s`, `3000/1m`, `5/100ms` (≥ 1 req/s). Omit for closed-loop max throughput |
-| `-p, --pipeline <N>` | Pipeline N requests per connection, written in one go: works with a static request, `--targets` (N consecutive targets per batch) and a Lua `request()` (called N times per batch). A `request()` that already returns several requests (like `scripts/pipeline.lua`) keeps its own batch, and `-p` is ignored with a warning |
+| `-p, --pipeline <N>` | Pipeline N requests per connection, written in one go: works with a static request, `--targets` (N consecutive targets per batch) and a Lua `request()` (called N times per batch). A `request()` that already returns several requests (like `scripts/pipeline.lua`) keeps its own batch, and `-p` is ignored with a warning. With HTTP/2: up to N concurrent streams per connection (default 1) |
+| `--http2` | HTTP/2 over TLS (`https://` URLs), negotiated with ALPN `h2`. A server that does not select `h2` stops the run with exit code 1 (no fallback to HTTP/1.1) |
+| `--h2c` | Cleartext HTTP/2 with prior knowledge (`http://` URLs, also with `--unix-socket`) |
 | `--no-keepalive` | Open a new connection for every request (sends `Connection: close` unless you set `Connection`). Not with `-p` |
 | `--source-ip <IPs>` | Bind new connections to these local addresses, round-robin, comma-separated. Each connection uses one of the target's address family. On Linux, `IP_BIND_ADDRESS_NO_PORT` lets one address carry more than 64k connections |
 | `-n, --requests <N>` | Stop after exactly N responses. Without `-d`, there is no time limit |
@@ -252,15 +254,17 @@ wperfk merge --intervals node*.jsonl > combined.jsonl  # --interval-out lines, p
 
 **TLS notes:** `--verify` without `--cacert` uses the system CA bundle on Linux, macOS and FreeBSD, and the Windows certificate store on Windows. With TLS 1.3, a server that rejects the client certificate does so after the handshake, so it shows up as read errors rather than connect errors.
 
+**HTTP/2 notes:** one nghttp2 session per connection. `-p N` keeps up to N streams in flight per connection, fewer if the server's `SETTINGS_MAX_CONCURRENT_STREAMS` is lower (one stream until the server's SETTINGS arrive). Every stream is one request with its own latency, status code and expectations; in `-R` mode a connection's k-th request is due at k/rate, and corrected latency follows the same rule as HTTP/1.1, per stream (a stream starts at its schedule when all streams were busy then). `-B` has no effect. Requests from every source (static, Lua `request()`, `--targets`) are converted from HTTP/1.1 text: `Host` becomes `:authority`, header names are lowercased, and `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, `HTTP2-Settings` and `TE` (except `TE: trailers`) are dropped; upgrade and `CONNECT` requests are rejected. Lua `response()` gets lowercase header names, trailers included (e.g. `grpc-status`). A `GOAWAY` finishes the streams the server accepted, then reconnects: a reconnect, not an error (one with an error code also counts a read error); streams above its last stream id are sent again. A stream the server resets (`RST_STREAM`) counts in `errors.reset`. `--no-keepalive` sends one request per connection. `bytes` counts HTTP/2 frames as read (after TLS).
+
 **`--json` output** (one object, latencies in µs):
 
 ```json
 {"tool":"wperfk","version":"0.1.0","url":"http://…","mode":"rate","rate":100,
  "threads":2,"connections":4,"duration_s":2,"runtime_us":2001234,
- "pipeline":1,"warmup_s":0,"requests_limit":0,"bailout":0,"stopped_by":"duration",
+ "pipeline":1,"warmup_s":0,"requests_limit":0,"bailout":0,"stopped_by":"duration","protocol":"http/1.1",
  "requests":202,"bytes":34436,"requests_per_sec":100.94,"bytes_per_sec":17207.8,
  "rate_achieved_pct":100.94,"schedule_lag_max_us":1830,"rate_limited_by":"none",
- "errors":{"total":0,"connect":0,"read":0,"write":0,"timeout":0,"status":0,"mismatch":0},
+ "errors":{"total":0,"connect":0,"read":0,"write":0,"timeout":0,"status":0,"mismatch":0,"reset":0},
  "status_codes":{"200":202},"latency_unit":"us",
  "latency":{"min":…,"max":…,"mean":…,"stdev":…,"p50":…,"p75":…,"p90":…,"p99":…,"p99_9":…,"p99_99":…,"p99_999":…},
  "latency_uncorrected":{…},
@@ -303,8 +307,8 @@ make                      # macOS: needs `brew install openssl@3` (auto-detected
 make WITH_LUAJIT=/prefix  # optional: use an installed LuaJIT 2.1
 make WITH_OPENSSL=/prefix # optional: use a specific OpenSSL
 make STATIC=1 VERSION=x.y # release-style build (use Alpine/musl on Linux)
-make check                # unit tests (parsers, thresholds, histogram files, targets/HAR)
-tests/smoke.sh ./wperfk   # end to end: HTTP, HTTPS, every script in scripts/, the CO correction
+make check                # unit tests (parsers, thresholds, histogram files, targets/HAR, HTTP/2 requests)
+tests/smoke.sh ./wperfk   # end to end: HTTP, HTTPS, every script in scripts/, the CO correction, HTTP/2 (needs `pip install h2`)
 make fuzz && tests/fuzz.sh 60   # libFuzzer + ASan/UBSan on every input parser (needs clang)
 bench/bench.py --tools wperfk=./wperfk,wrk=/path/wrk,oha=/path/oha   # comparison (needs Go for the server)
 ```
@@ -347,7 +351,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P19 | `--interval-out`: one JSON line per interval (counts, errors, status codes, stage, exact sparse histograms), aligned to the run origin; `merge --intervals` merges nodes by index | ✅ done |
 | P20 | Per-target statistics: requests, errors and latency per `--targets` entry in `--json` and the `--latency` report; C serves the targets (no Lua call per request) | ✅ done |
 | P21 | Targets on more than one origin: one origin per connection, connections split by targets per origin, http and https mixed, `--resolve` per host | ✅ done |
-| P22 | HTTP/2 (h2 and h2c) via nghttp2 | planned |
+| P22 | HTTP/2 via nghttp2: `--http2` (TLS, ALPN) and `--h2c`, `-p` concurrent streams, per-stream latency and CO correction, GOAWAY reconnects, `errors.reset` | ✅ done |
 | P23 | HTTP/3 via ngtcp2 and nghttp3 | planned |
 | P24 | Performance pass from the P15 profiles | planned |
 
@@ -369,6 +373,7 @@ wperfk exists because of **wrk** (Will Glozer), **wrk2** (Gil Tene, Mike Barker)
 
 - the redis `ae` event loop (Salvatore Sanfilippo)
 - llhttp (Fedor Indutny and Node.js contributors)
+- nghttp2 (Tatsuhiro Tsujikawa and contributors), MIT, pinned submodule `deps/nghttp2`; the Makefile builds its library sources directly (no cmake or autotools)
 - LuaJIT (Mike Pall)
 - HdrHistogram C (Michael Barker)
 - TinyMT (Saito & Matsumoto)

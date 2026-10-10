@@ -55,11 +55,26 @@ ifeq ($(STATIC),1)
 endif
 
 SRC  := wrk.c net.c ssl.c aprintf.c stats.c script.c units.c \
-		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c thresholds.c stages.c intervals.c $(WIN_SRC)
+		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c thresholds.c stages.c intervals.c \
+		hreq.c h2.c $(WIN_SRC)
 BIN  := wperfk$(EXE)
 
 LLHTTP_OBJ := $(ODIR)/llhttp_api.o $(ODIR)/llhttp_http.o $(ODIR)/llhttp.o
-OBJ  := $(patsubst %.c,$(ODIR)/%.o,$(SRC)) $(ODIR)/bytecode.o $(LLHTTP_OBJ) $(WIN_OBJ)
+
+# nghttp2 (HTTP/2): its library sources only, no cmake/autotools. The version
+# header is generated from configure.ac; the HAVE_* are what its configure finds.
+NGHTTP2     := deps/nghttp2/lib
+NGHTTP2_SRC := $(wildcard $(NGHTTP2)/*.c)
+NGHTTP2_OBJ := $(patsubst $(NGHTTP2)/%.c,$(ODIR)/nghttp2/%.o,$(NGHTTP2_SRC))
+NGHTTP2_VER := $(ODIR)/nghttp2/nghttp2/nghttp2ver.h
+CFLAGS      += -DNGHTTP2_STATICLIB -I$(NGHTTP2)/includes -I$(ODIR)/nghttp2
+ifeq ($(TARGET), windows)
+	NGHTTP2_DEFS := -DWIN32 -DHAVE_WINDOWS_H -DHAVE_GETTICKCOUNT64
+else
+	NGHTTP2_DEFS := -DHAVE_ARPA_INET_H -DHAVE_NETINET_IN_H -DHAVE_CLOCK_GETTIME -DHAVE_DECL_CLOCK_MONOTONIC=1
+endif
+
+OBJ  := $(patsubst %.c,$(ODIR)/%.o,$(SRC)) $(ODIR)/bytecode.o $(LLHTTP_OBJ) $(NGHTTP2_OBJ) $(WIN_OBJ)
 
 LUAJIT_DIR := deps/LuaJIT/src
 
@@ -101,7 +116,7 @@ $(BIN): $(OBJ)
 	@$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 # Every object depends on every header: struct layouts are shared across files.
-$(OBJ): config.h Makefile $(LUAJIT_DEP) $(wildcard src/*.h) | $(ODIR)
+$(OBJ): config.h Makefile $(LUAJIT_DEP) $(wildcard src/*.h) $(NGHTTP2_VER) | $(ODIR)
 
 $(ODIR):
 	@mkdir -p $@
@@ -133,6 +148,19 @@ $(ODIR)/llhttp.o: deps/llhttp/llhttp.c deps/llhttp/llhttp.h | $(ODIR)
 	@echo CC $<
 	@$(CC) $(CFLAGS) -w -c -o $@ $<
 
+$(NGHTTP2)/includes/nghttp2/nghttp2ver.h.in deps/nghttp2/configure.ac:
+	@echo "deps/nghttp2 missing: run git submodule update --init"; exit 1
+
+$(NGHTTP2_VER): $(NGHTTP2)/includes/nghttp2/nghttp2ver.h.in deps/nghttp2/configure.ac
+	@mkdir -p $(dir $@)
+	@v=$$(sed -n 's/^AC_INIT(\[nghttp2\], \[\([0-9.]*\)\].*/\1/p' deps/nghttp2/configure.ac); \
+	 n=$$(echo $$v | awk -F. '{ printf "0x%02x%02x%02x", $$1, $$2, $$3 }'); \
+	 sed -e "s/@PACKAGE_VERSION@/$$v/" -e "s/@PACKAGE_VERSION_NUM@/$$n/" $< > $@
+
+$(ODIR)/nghttp2/%.o: $(NGHTTP2)/%.c $(NGHTTP2_VER)
+	@echo CC $<
+	@$(CC) $(CFLAGS) $(NGHTTP2_DEFS) -DBUILDING_NGHTTP2 -w -c -o $@ $<
+
 # Unit tests (wrk.c is compiled into the test, so link every other object).
 UNIT_BIN := $(ODIR)/unit$(EXE)
 UNIT_OBJ := $(filter-out $(ODIR)/wrk.o,$(OBJ))
@@ -149,8 +177,8 @@ check: $(UNIT_BIN)
 # so it is instrumented; run them with tests/fuzz.sh.
 FUZZ_CC      ?= clang
 FUZZ_FLAGS   ?= -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined
-FUZZ_TARGETS := threshold args hist targets intervals
-FUZZ_OBJ     := $(filter-out $(ODIR)/wrk.o $(ODIR)/thresholds.o $(ODIR)/units.o $(ODIR)/stages.o $(ODIR)/intervals.o,$(OBJ))
+FUZZ_TARGETS := threshold args hist targets intervals hreq
+FUZZ_OBJ     := $(filter-out $(ODIR)/wrk.o $(ODIR)/thresholds.o $(ODIR)/units.o $(ODIR)/stages.o $(ODIR)/intervals.o $(ODIR)/hreq.o,$(OBJ))
 
 fuzz: $(FUZZ_OBJ)
 	@for t in $(FUZZ_TARGETS); do \

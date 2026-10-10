@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <string.h>
 
 #include <openssl/evp.h>
 #include <openssl/err.h>
@@ -93,6 +94,7 @@ SSL_CTX *ssl_init(const tls_opts *opts) {
                     SSL_CTX_use_PrivateKey_file(ctx, opts->key ? opts->key : opts->cert, SSL_FILETYPE_PEM) != 1 ||
                     SSL_CTX_check_private_key(ctx) != 1) goto fail;
             }
+            if (opts->alpn && SSL_CTX_set_alpn_protos(ctx, opts->alpn, opts->alpn_len) != 0) goto fail;
             SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
             SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
             verify_peer = opts->verify;
@@ -167,4 +169,12 @@ status ssl_write(connection *c, char *buf, size_t len, size_t *n) {
 
 size_t ssl_readable(connection *c) {
     return SSL_pending(c->ssl);
+}
+
+// The protocol the server selected with ALPN is proto.
+bool ssl_alpn_is(connection *c, const char *proto) {
+    const unsigned char *p = NULL;
+    unsigned len = 0;
+    SSL_get0_alpn_selected(c->ssl, &p, &len);
+    return len == strlen(proto) && !memcmp(p, proto, len);
 }

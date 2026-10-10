@@ -149,7 +149,7 @@ static double actual_value(const threshold *t, const run_result *r) {
     struct hdr_histogram *h = r->latency;
     bool lat = h && h->total_count > 0;
     const errors *e = &r->errors;
-    double errs = (double) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch;
+    double errs = (double) e->connect + e->read + e->write + e->timeout + e->status + e->mismatch + e->reset;
     switch (t->metric) {
         case M_PCT:      return lat ? (double) hdr_value_at_percentile(h, t->pct) : NAN;
         case M_MEAN:     return lat ? hdr_mean(h) : NAN;

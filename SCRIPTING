@@ -107,6 +107,8 @@ Done
       read    = N, -- total socket read errors
       write   = N, -- total socket write errors
       status  = N, -- total HTTP status codes > 399
-      timeout = N  -- total request timeouts
+      timeout = N, -- total request timeouts
+      mismatch = N, -- total --expect-status/--expect-body failures
+      reset   = N  -- total HTTP/2 streams reset by the server
     }
   }

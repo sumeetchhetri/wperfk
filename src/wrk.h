@@ -22,6 +22,7 @@
 #include "url.h"
 #include "hdr_histogram.h"
 #include "intervals.h"
+#include "hreq.h"
 
 #ifndef VERSION
 #define VERSION  "0.1.0-dev"
@@ -61,6 +62,8 @@
 #define OPT_STAGES     278
 #define OPT_INTERVAL_OUT 279
 #define OPT_INTERVAL   280
+#define OPT_HTTP2      281
+#define OPT_H2C        282
 #define STAGE_TICK_MS  20     // --stages with connections: ramp step
 #define MAX_SOURCE_IPS 64
 #define MAX_RESOLVE    16
@@ -134,6 +137,8 @@ typedef struct {
     uint64_t errors_reported;
     uint64_t lag_max;    // -R: worst delay of a send behind its schedule (us)
     bool warming;
+    hreq_set *mux_static;  // HTTP/2: the static request, converted once
+    hreq_set **mux_targets;  // HTTP/2 --targets: each target converted on first use
     struct connection *cs;
     // --interval-out: this interval's responses, and the counters when it began
     struct hdr_histogram *iv_latency, *iv_u_latency;
@@ -150,6 +155,22 @@ typedef struct {
     size_t length;
     char  *cursor;
 } buffer;
+
+// HTTP/2 (and HTTP/3) request in flight: one per stream slot (-p of them).
+typedef struct {
+    int64_t   id;              // stream id; -1: slot free
+    uint64_t  start;           // sent
+    uint64_t  corrected_start; // -R: corrected latency starts here
+    int       status;          // final :status (0: none yet)
+    bool      interim;         // headers of a 1xx response are being received
+    bool      reset;           // the server reset the stream
+    hreq_set *req;             // holds the request (and body) while it is sent
+    const hreq *r;
+    size_t    body_off;
+    buffer    headers;         // response(): name\0value\0..., trailers included
+    buffer    body;
+    target_stats *ts;      // --targets: the target this stream carries
+} stream;
 
 typedef struct connection {
     thread *thread;
@@ -189,6 +210,18 @@ typedef struct connection {
     char *sni;                // its TLS server name (NULL: cfg.host)
     char *tbuf;               // --targets with -p: the batch
     size_t tcap;
+    // HTTP/2: one session per connection, -p stream slots
+    void    *mux;             // nghttp2_session (NULL: HTTP/1.1)
+    stream  *streams;
+    uint64_t inflight;        // slots in use
+    uint64_t mux_sent;        // requests started on this connection
+    bool     goaway;          // the server sent GOAWAY: no new streams, reconnect when drained
+    long long mux_timer_id;   // the earliest send timer armed (-1: none), due at mux_timer_at
+    uint64_t mux_timer_at;
+    hreq_set *mux_reqs;       // dynamic request(): the requests not yet sent
+    size_t   mux_next;
+    char    *out;             // bytes for the socket, out_off..out_len still to write
+    size_t   out_off, out_len, out_cap;
     bool has_pending;
     bool delayed;
     bool caught_up;

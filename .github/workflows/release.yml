@@ -73,7 +73,11 @@ jobs:
           fi
 
       - name: Smoke test
-        run: tests/smoke.sh ./wperfk
+        run: |
+          # the HTTP/2 test server needs python3 h2
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq python3-h2
+          else python3 -m pip install --user --break-system-packages h2; fi
+          tests/smoke.sh ./wperfk
 
       - name: Package
         run: tools/package.sh "$VERSION" "${{ matrix.os }}" "${{ matrix.arch }}"
@@ -134,7 +138,7 @@ jobs:
           msystem: ${{ matrix.msystem }}
           update: true
           install: make git zip
-          pacboy: toolchain:p openssl:p python:p
+          pacboy: toolchain:p openssl:p python:p python-pip:p
 
       - name: Build, test, package
         run: |
@@ -146,6 +150,7 @@ jobs:
           if "$OD" -p wperfk.exe | grep "DLL Name" | grep -iE "libssl|libcrypto|libwinpthread|libgcc|libc\+\+"; then
             echo "::error::wperfk.exe depends on non-system DLLs"; exit 1
           fi
+          python -m pip install --break-system-packages h2 || echo "::warning::no h2 module: HTTP/2 smoke tests skipped"
           tests/smoke.sh ./wperfk.exe
           tools/package.sh "$VERSION" windows ${{ matrix.arch }}
 
@@ -174,6 +179,7 @@ jobs:
             VERSION=${GITHUB_REF_NAME#v}
             gmake -j2 STATIC=1 VERSION="$VERSION"
             file wperfk
+            pkg install -y py311-h2 || echo "no py311-h2: HTTP/2 smoke tests skipped"
             bash tests/smoke.sh ./wperfk
             bash tools/package.sh "$VERSION" freebsd amd64
 

@@ -391,7 +391,8 @@ void script_errors(lua_State *L, errors *errors) {
         errors->write,
         errors->status,
         errors->timeout,
-        errors->mismatch
+        errors->mismatch,
+        errors->reset
     };
     const table_field fields[] = {
         { "connect", LUA_TNUMBER, &e[0] },
@@ -400,6 +401,7 @@ void script_errors(lua_State *L, errors *errors) {
         { "status",  LUA_TNUMBER, &e[3] },
         { "timeout", LUA_TNUMBER, &e[4] },
         { "mismatch", LUA_TNUMBER, &e[5] },
+        { "reset",   LUA_TNUMBER, &e[6] },
         { NULL,      0,           NULL  },
     };
     lua_newtable(L);

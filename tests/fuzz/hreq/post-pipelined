@@ -1,0 +1,8 @@
+POST /p HTTP/1.1
+Host: a:80
+Content-Length: 5
+Connection: close
+TE: trailers
+
+helloGET http://x.test/q HTTP/1.1
+

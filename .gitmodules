@@ -2,3 +2,6 @@
 	path = deps/LuaJIT
 	url = https://github.com/LuaJIT/LuaJIT
 	branch = v2.1
+[submodule "deps/nghttp2"]
+	path = deps/nghttp2
+	url = https://github.com/nghttp2/nghttp2
