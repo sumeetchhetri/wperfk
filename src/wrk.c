@@ -7,6 +7,7 @@
 #include "stats.h"
 #include "prometheus.h"
 #include "h2.h"
+#include "h3.h"
 #include "mux.h"
 
 // Max recordable latency of 1 day
@@ -58,13 +59,15 @@ static struct config {
     int      source_count;
     struct sockaddr_storage source[MAX_SOURCE_IPS];
     socklen_t source_len[MAX_SOURCE_IPS];
-    bool     http2;      // --http2 (TLS, ALPN h2) or --h2c (cleartext, prior knowledge)
+    bool     mux;        // multiplexed: --http2 (TLS, ALPN h2), --h2c (prior knowledge) or --http3
     bool     h2c;
+    bool     http3;      // --http3: QUIC (ngtcp2 + nghttp3)
     uint64_t streams;    // HTTP/2: -p, max concurrent streams per connection
     char    *authority;  // HTTP/2: :authority of requests without a Host header
 } cfg;
 
 bool mux_want_headers, mux_want_body;
+uint64_t mux_slots;
 
 static struct {
     stats *requests;
@@ -163,6 +166,7 @@ static void usage() {
            "                           (HTTP/2: N concurrent streams, default 1) \n"
            "        --http2            HTTP/2 over TLS (ALPN h2; https URLs)     \n"
            "        --h2c              HTTP/2 cleartext, prior knowledge (http)  \n"
+           "        --http3            HTTP/3 over QUIC (https URLs)             \n"
            "        --stages     <S>   Load shape: DUR:TARGET,... each a linear  \n"
            "                           ramp from the previous target (from 0);  \n"
            "                           0s steps. TARGET is req/s, or connections\n"
@@ -239,7 +243,7 @@ int main(int argc, char **argv) {
     }
 
     // HTTP/2: -p is streams, not a pipelined batch: request() makes one request.
-    script_request_defaults(cfg.method, cfg.body, cfg.body_len, cfg.http2 ? 1 : cfg.pipeline);
+    script_request_defaults(cfg.method, cfg.body, cfg.body_len, cfg.mux ? 1 : cfg.pipeline);
     script_targets(cfg.targets);
 
     char *schema  = copy_url_part(url, &parts, UF_SCHEMA);
@@ -248,8 +252,8 @@ int main(int argc, char **argv) {
     char *service = port ? port : schema;
 
     if (!strncmp("https", schema, 5)) {
-        if (cfg.http2) {
-            cfg.tls.alpn     = (const unsigned char *) "\x02h2";
+        if (cfg.mux) {
+            cfg.tls.alpn     = (const unsigned char *) (cfg.http3 ? "\x02h3" : "\x02h2");
             cfg.tls.alpn_len = 3;
         }
         if ((cfg.ctx = ssl_init(&cfg.tls)) == NULL) {
@@ -260,7 +264,12 @@ int main(int argc, char **argv) {
     }
 	
     cfg.host = cfg.tls.sni ? (char *) cfg.tls.sni : host;
-    if (cfg.http2) {
+    if (cfg.http3 && h3_init(cfg.ctx, cfg.tls.verify)) {
+        fprintf(stderr, "--http3: this wperfk was built without HTTP/3 (it needs OpenSSL >= 3.5 at build time)\n");
+        exit(1);
+    }
+    if (cfg.mux) {
+        mux_slots = cfg.streams;
         h2_init();
         bool v6 = strchr(host, ':') != NULL;
         aprintf(&cfg.authority, "%s%s%s%s%s", v6 ? "[" : "", host, v6 ? "]" : "", port ? ":" : "", port ? port : "");
@@ -301,6 +310,7 @@ int main(int argc, char **argv) {
     }
 
     lua_State *L = script_create(cfg.script, url, headers);
+    script_udp(cfg.http3);
     if (cfg.unix_socket) {
         if (!script_unix_addr(L, cfg.unix_socket)) {
             fprintf(stderr, "unable to connect to unix socket %s\n", cfg.unix_socket);
@@ -362,11 +372,11 @@ int main(int argc, char **argv) {
             uint64_t per_call = cfg.targets ? 1 : script_verify_request(t->L);   // requests in one request() result
             cfg.dynamic  = !cfg.targets && !script_is_static(t->L);
             cfg.pipeline = per_call;
-            if (cfg.targets) {   // HTTP/2: one target per stream, -p is the stream count
-                targets_init(t, cfg.http2 ? 1 : pipeline, connect_host);
-                if (cfg.http2) cfg.pipeline = cfg.streams;
-            } else if (cfg.http2) {
-                cfg.pipeline = cfg.streams;   // HTTP/2: streams, each request its own
+            if (cfg.targets) {   // HTTP/2, HTTP/3: one target per stream, -p is the stream count
+                targets_init(t, cfg.mux ? 1 : pipeline, connect_host);
+                if (cfg.mux) cfg.pipeline = cfg.streams;
+            } else if (cfg.mux) {
+                cfg.pipeline = cfg.streams;   // HTTP/2, HTTP/3: streams, each request its own
             } else if (cfg.dynamic && pipeline > 1) {
                 if (per_call == 1) {        // request() returns one: batch -p of them
                     cfg.batch    = pipeline;
@@ -642,16 +652,17 @@ static int stop_thread(aeEventLoop *loop, long long id, void *data) {
 }
 
 static void close_connection(thread *thread, connection *c) {
-    if (c->fd >= 0) {
-        aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
-        SOCK(c)->close(c);
-        wpk_close(c->fd);
-    }
-    if (c->mux) {   // HTTP/2: streams in flight die with the session
-        h2_free(c);
+    if (c->mux) {   // HTTP/2, HTTP/3: streams in flight die with the session (h3_free still sends)
+        if (cfg.http3) h3_free(c);
+        else           h2_free(c);
         for (uint64_t i = 0; i < cfg.streams; i++) {
             if (c->streams[i].id >= 0) mux_release(c, &c->streams[i]);
         }
+    }
+    if (c->fd >= 0) {
+        aeDeleteFileEvent(thread->loop, c->fd, AE_WRITABLE | AE_READABLE);
+        if (!cfg.http3) SOCK(c)->close(c);
+        wpk_close(c->fd);
     }
     c->inflight = 0;
     c->mux_sent = 0;
@@ -710,7 +721,7 @@ void *thread_main(void *arg) {
 
     if (!cfg.dynamic && !target_count) {
         script_request(thread->L, &request, &length);
-        if (cfg.http2) {
+        if (cfg.mux) {
             const char *err;
             if (!(thread->mux_static = hreq_parse(request, length, cfg.h2c ? "http" : "https", cfg.authority, &err))) {
                 fprintf(stderr, "request cannot be sent over HTTP/2: %s\n", err);
@@ -741,7 +752,7 @@ void *thread_main(void *arg) {
             c->sni    = o->primary ? NULL : o->host;
             tls       = o->tls;
         }
-        c->ssl        = tls ? SSL_new(cfg.ctx) : NULL;
+        c->ssl        = tls && !cfg.http3 ? SSL_new(cfg.ctx) : NULL;   // HTTP/3: one per QUIC connection
         c->request    = request;
         c->length     = length;
         c->throughput = throughput;
@@ -750,7 +761,7 @@ void *thread_main(void *arg) {
         c->caught_up  = true;
         c->active     = !cfg.stages.conns;
         c->fd         = -1;
-        if (cfg.http2) {
+        if (cfg.mux) {
             c->streams = zcalloc(cfg.streams * sizeof(stream));
             for (uint64_t k = 0; k < cfg.streams; k++) c->streams[k].id = -1;
             c->mux_timer_id = -1;
@@ -821,7 +832,9 @@ static int connect_socket(thread *thread, connection *c) {
     struct aeEventLoop *loop = thread->loop;
     int fd, flags;
 
-    fd = wpk_socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+    // HTTP/3: a UDP socket, connected so that send() and recv() need no addresses
+    fd = cfg.http3 ? wpk_socket(addr->ai_family, SOCK_DGRAM, IPPROTO_UDP)
+                   : wpk_socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
     if (fd < 0) goto error;
 
     wpk_nonblock(fd);
@@ -846,9 +859,18 @@ static int connect_socket(thread *thread, connection *c) {
         if (!wpk_connect_pending()) goto error;
     }
 
-    wpk_nodelay(fd);
-
     c->latest_connect = time_us();
+
+    if (cfg.http3) {   // the QUIC handshake starts now; mux_up() when it completes
+        c->fd = fd;
+        if (h3_open(c, c->sni ? c->sni : cfg.host)) {   // --targets: its origin's name
+            c->fd = -1;
+            goto error;
+        }
+        return fd;
+    }
+
+    wpk_nodelay(fd);
 
     flags = AE_READABLE | AE_WRITABLE;
     if (aeCreateFileEvent(loop, fd, flags, socket_connected, c) == AE_OK) {
@@ -1340,7 +1362,7 @@ static void socket_connected(aeEventLoop *loop, int fd, void *data, int mask) {
     c->connected  = true;
     c->idle_since = now;
 
-    if (cfg.http2) {
+    if (cfg.mux) {
         if (cfg.ctx && !ssl_alpn_is(c, "h2")) {
             static volatile int reported = 0;
             if (__sync_bool_compare_and_swap(&reported, 0, 1)) {
@@ -1504,7 +1526,7 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
 #define MUX_OUT_BATCH 16384   // gather frames up to this much per socket write
 
 static uint64_t mux_limit(connection *c) {
-    return MIN(cfg.streams, h2_max_streams(c));
+    return MIN(cfg.streams, cfg.http3 ? h3_max_streams(c) : h2_max_streams(c));
 }
 
 static void mux_release(connection *c, stream *s) {
@@ -1610,12 +1632,14 @@ static void mux_pump(connection *c) {
         s->status   = 0;
         s->reset    = s->interim = false;
         s->body_off = 0;
+        s->done_at  = 0;
+        s->rejected = false;
         if (cfg.rate) {   // the P16 rule, per stream: see socket_writeable
             uint64_t k = c->complete + c->inflight;
             uint64_t expected = cfg.stages.count ? stage_due(c, k) : c->thread_start + k / c->throughput;
             s->corrected_start = c->idle_since <= expected ? now : expected;
         }
-        int64_t id = h2_submit(c, s);
+        int64_t id = cfg.http3 ? h3_submit(c, s) : h2_submit(c, s);
         if (id < 0) {
             mux_release(c, s);
             thread->errors.write++;
@@ -1676,21 +1700,50 @@ static void mux_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
 }
 
 // After the session ran (bytes in, a timer): close, reconnect, or send more.
-static void mux_settle(connection *c) {
+void mux_settle(connection *c) {
     thread *thread = c->thread;
     if (!c->inflight) {
         if (!c->active) {   // a --stages ramp is closing this connection
             close_connection(thread, c);
             return;
         }
-        if (c->goaway || h2_done(c) || (cfg.no_keepalive && c->mux_sent)) {
+        if (c->goaway || (cfg.http3 ? h3_done(c) : h2_done(c)) || (cfg.no_keepalive && c->mux_sent)) {
             thread->reconnects++;
             reconnect_socket(thread, c);
             return;
         }
     }
     mux_pump(c);
-    mux_flush(c);
+    if (!cfg.http3) mux_flush(c);
+    else if (h3_flush(c)) mux_lost(c, c->connected ? MUX_LOST_ERROR : MUX_LOST_CONNECT);
+}
+
+// HTTP/3: the QUIC handshake (transport and TLS in one) completed.
+void mux_up(connection *c) {
+    thread *thread = c->thread;
+    uint64_t now = time_us();
+    hdr_record_value(thread->connect_histogram, now - c->latest_connect);
+    hdr_record_value(thread->tls_histogram, now - c->latest_connect);
+    c->connected  = true;
+    c->idle_since = now;
+}
+
+// HTTP/3: the connection ended outside a stream; replace it.
+void mux_lost(connection *c, int how) {
+    thread *thread = c->thread;
+    if (how == MUX_LOST_CONNECT) {   // as socket_connected: retry after a pause
+        thread->errors.connect++;
+        if (cfg.bailout) report_errors(thread);
+        close_connection(thread, c);
+        aeCreateTimeEvent(thread->loop, CONNECT_RETRY_MS, delayed_reconnect, c, NULL);
+        return;
+    }
+    if (how == MUX_LOST_CLOSED && !c->inflight) {
+        thread->reconnects++;
+    } else {
+        thread->errors.read++;
+    }
+    reconnect_socket(thread, c);
 }
 
 static void mux_readable(aeEventLoop *loop, int fd, void *data, int mask) {
@@ -1729,7 +1782,7 @@ static void mux_readable(aeEventLoop *loop, int fd, void *data, int mask) {
 // From the protocol glue, also while it runs: count, free the slot, never close.
 void mux_stream_closed(connection *c, stream *s, int how) {
     thread *thread = c->thread;
-    uint64_t now = time_us();
+    uint64_t now = s->done_at ? s->done_at : time_us();   // HTTP/3: the response ended before its stream closed
     bool full = c->inflight >= mux_limit(c);
 
     if (how == MUX_DONE) {
@@ -1834,6 +1887,7 @@ static struct option longopts[] = {
     { "interval",       required_argument, NULL, OPT_INTERVAL },
     { "http2",          no_argument,       NULL, OPT_HTTP2 },
     { "h2c",            no_argument,       NULL, OPT_H2C },
+    { "http3",          no_argument,       NULL, OPT_HTTP3 },
     { NULL,             0,                 NULL,  0  }
 };
 
@@ -2005,10 +2059,13 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
                 }
                 break;
             case OPT_HTTP2:
-                cfg->http2 = true;
+                cfg->mux = true;
                 break;
             case OPT_H2C:
-                cfg->http2 = cfg->h2c = true;
+                cfg->mux = cfg->h2c = true;
+                break;
+            case OPT_HTTP3:
+                cfg->mux = cfg->http3 = true;
                 break;
             case 'm':
                 cfg->method = optarg;
@@ -2028,6 +2085,11 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
                 break;
             case 'v':
                 printf("wperfk %s [%s]\n", VERSION, aeGetApiName());
+#ifdef HAVE_HTTP3
+                printf("Protocols: HTTP/1.1, HTTP/2, HTTP/3\n");
+#else
+                printf("Protocols: HTTP/1.1, HTTP/2 (built without HTTP/3)\n");
+#endif
                 printf("Based on wrk2 (C) 2014 Gil Tene, Mike Barker and wrk (C) 2012 Will Glozer and Extended/Updated by Sumeet Chhetri 2026\n");
                 version = true;
                 break;
@@ -2081,8 +2143,12 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
         fprintf(stderr, "invalid URL: %s\n", target_url);
         return -1;
     }
-    if (cfg->http2) {
+    if (cfg->mux) {
         bool https = parts->field_data[UF_SCHEMA].len == 5;   // "https" (vs "http")
+        if (cfg->http3 && (cfg->h2c || !https || cfg->unix_socket)) {
+            fprintf(stderr, "--http3 needs an https:// URL, and no --h2c or --unix-socket\n");
+            return -1;
+        }
         if (cfg->h2c == https) {
             fprintf(stderr, cfg->h2c ? "--h2c is cleartext: use --http2 for an https:// URL\n"
                                      : "--http2 needs an https:// URL: use --h2c for cleartext HTTP/2\n");
@@ -2264,7 +2330,7 @@ static void print_json(FILE *out, char *url, uint64_t runtime_us, uint64_t compl
     fprintf(out, ",\"pipeline\":%"PRIu64",\"warmup_s\":%"PRIu64",\"requests_limit\":%"PRIu64
                  ",\"bailout\":%"PRIu64",\"stopped_by\":\"%s\"",
             cfg.pipeline, cfg.warmup, cfg.requests, cfg.bailout, stop_names[stopped_by]);
-    fprintf(out, ",\"protocol\":\"%s\"", cfg.h2c ? "h2c" : cfg.http2 ? "h2" : "http/1.1");
+    fprintf(out, ",\"protocol\":\"%s\"", cfg.http3 ? "h3" : cfg.h2c ? "h2c" : cfg.mux ? "h2" : "http/1.1");
     fprintf(out, ",\"runtime_us\":%"PRIu64",\"requests\":%"PRIu64",\"bytes\":%"PRIu64
                  ",\"requests_per_sec\":%.2f,\"bytes_per_sec\":%.2f",
             runtime_us, complete, bytes,
@@ -2409,7 +2475,9 @@ static struct addrinfo *resolve_origin(const char *host, const char *service) {
         return NULL;
     }
     for (a = res; a && !found; a = a->ai_next) {
-        int fd = wpk_socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        // HTTP/3: probe with UDP, as wrk.connect() does (connect() then only checks the route)
+        int fd = cfg.http3 ? wpk_socket(a->ai_family, SOCK_DGRAM, IPPROTO_UDP)
+                           : wpk_socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (fd == -1) continue;
         if (wpk_connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
             found = zcalloc(sizeof(*found));

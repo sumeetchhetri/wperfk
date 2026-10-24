@@ -648,10 +648,18 @@ static int script_wrk_lookup(lua_State *L) {
     return 1;
 }
 
+static bool probe_udp = false;
+
+// HTTP/3: wrk.connect() probes with UDP (connect() only checks the route).
+void script_udp(bool udp) {
+    probe_udp = udp;
+}
+
 static int script_wrk_connect(lua_State *L) {
     struct addrinfo *addr = checkaddr(L);
     int fd, connected = 0;
-    if ((fd = wpk_socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol)) != -1) {
+    if ((fd = probe_udp ? wpk_socket(addr->ai_family, SOCK_DGRAM, IPPROTO_UDP)
+                        : wpk_socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol)) != -1) {
         connected = wpk_connect(fd, addr->ai_addr, addr->ai_addrlen) == 0;
         wpk_close(fd);
     }

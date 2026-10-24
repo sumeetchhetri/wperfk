@@ -64,6 +64,7 @@
 #define OPT_INTERVAL   280
 #define OPT_HTTP2      281
 #define OPT_H2C        282
+#define OPT_HTTP3      283
 #define STAGE_TICK_MS  20     // --stages with connections: ramp step
 #define MAX_SOURCE_IPS 64
 #define MAX_RESOLVE    16
@@ -167,6 +168,10 @@ typedef struct {
     hreq_set *req;             // holds the request (and body) while it is sent
     const hreq *r;
     size_t    body_off;
+    uint64_t  done_at;         // HTTP/3: when the response ended (0: at close)
+    bool      rejected;        // HTTP/3: reset with H3_REQUEST_REJECTED (not processed)
+    hreq_set *retired;         // HTTP/3: a finished request whose QUIC stream is still open
+    int64_t   retired_id;
     buffer    headers;         // response(): name\0value\0..., trailers included
     buffer    body;
     target_stats *ts;      // --targets: the target this stream carries
@@ -210,8 +215,8 @@ typedef struct connection {
     char *sni;                // its TLS server name (NULL: cfg.host)
     char *tbuf;               // --targets with -p: the batch
     size_t tcap;
-    // HTTP/2: one session per connection, -p stream slots
-    void    *mux;             // nghttp2_session (NULL: HTTP/1.1)
+    // HTTP/2 and HTTP/3: one session per connection, -p stream slots
+    void    *mux;             // nghttp2_session or h3conn (NULL: HTTP/1.1)
     stream  *streams;
     uint64_t inflight;        // slots in use
     uint64_t mux_sent;        // requests started on this connection

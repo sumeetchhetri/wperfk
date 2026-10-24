@@ -27,7 +27,7 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 | Ramps / stages | ✓ `--stages` (P18) | ✗ | ✗ | ✗ | ◐ (linear, sine pacers) | ✗ | ✗ | ✓ | ✓ | ✓ | ✓ |
 | HTTP/1.1 pipelining | ✓ `-p` (any request source) | via Lua | via Lua | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ |
 | HTTP/2 | ✓ `--http2`, `--h2c` (P22) | ✗ | ✗ | ✓ | ✓ | ◐ | ✓ | ✓ | ✓ | ◐ | ◐ |
-| HTTP/3 | ✗ | ✗ | ✗ | ◐ experimental | ✗ | ✗ | ✓ | ◐ extension? | ✗ | ✗ | ◐ plugin |
+| HTTP/3 | ✓ `--http3` (P23; builds with OpenSSL ≥ 3.5) | ✗ | ✗ | ◐ experimental | ✗ | ✗ | ✓ | ◐ extension? | ✗ | ✗ | ◐ plugin |
 | WebSocket / gRPC | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ / ✓ | ✓ / ◐ | ◐ | ◐ |
 | Response checks | ✓ `--expect-*`, Lua | Lua | Lua | ✗ | ✗ | ✗ | ✗ | ✓ checks | ✓ | ✓ | ✓ |
 | **SLO thresholds → exit code** | ✓ `--threshold` (P12) | ✗ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ | ✓ assertions | ◐ | ◐ |
@@ -39,7 +39,7 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 | Distributed | ◐ exact offline `merge` | ✗ | ✗ | ✗ | ◐ merge result files | ✗ | ✗ | ◐ k6-operator / cloud | ◐ Enterprise only | ✓ master/worker | ✓ (painful) |
 | Static prebuilt binaries | ✓ Linux, macOS, Windows x64+ARM64, FreeBSD | ✗ | ✗ | ✓ | ✓ | ✓ | distro pkgs | ✓ | ✗ (JVM) | ✗ (pip) | ✗ (JVM) |
 | Licence | Apache 2.0 | Modified Apache 2.0 | Apache 2.0 | MIT | MIT | MIT | MIT | **AGPL 3.0** | Apache 2.0 | MIT | Apache 2.0 |
-| **Feature coverage** | **75%** | **17%** | **22%** | **36%** | **36%** | **25%** | **25%** | **86%** | **78%** | **67%** | **69%** |
+| **Feature coverage** | **81%** | **17%** | **22%** | **36%** | **36%** | **25%** | **25%** | **86%** | **78%** | **67%** | **69%** |
 
 **Feature coverage** scores the 18 feature rows above: ✓ = 1, ◐ = ½, ✗ = 0, every row weighted equally. Engine and Licence are not scored. Any scripting language counts as ✓; "via Lua", "Lua" (a check you write yourself) and "distro pkgs" count as ½. The score measures breadth only, not speed, accuracy or quality. Class B frameworks score higher by design, because most of these rows are their territory. Within class A, compare wperfk with wrk, wrk2, oha and vegeta. The row is recomputed as each phase lands.
 
@@ -61,7 +61,7 @@ Ranked by how often the gap makes someone choose another tool.
 
 | # | Gap | Who has it | Why it matters | Suggested approach |
 |---|---|---|---|---|
-| G1 ◐ P22 | **No HTTP/2 (or h2c), no HTTP/3** (HTTP/2 done in P22; HTTP/3 is P23) | oha, vegeta, h2load, k6, Gatling; HTTP/3: h2load, oha (experimental) | Most production APIs behind ALBs, CDNs and Envoy speak h2, and CDNs increasingly offer h3. This is the most common reason to pick oha over wrk today. | HTTP/2: nghttp2 (MIT) in non-blocking callback mode, driven by `ae`; one session per connection; `-p N` becomes max concurrent streams; ALPN, or `--h2c` for prior knowledge. HTTP/3: ngtcp2 + nghttp3 (MIT) on OpenSSL 3.5's QUIC API, UDP sockets in the same event loop (wepoll on Windows). No framers of our own. |
+| G1 ✅ P22, P23 | **No HTTP/2 (or h2c), no HTTP/3** | oha, vegeta, h2load, k6, Gatling; HTTP/3: h2load, oha (experimental) | Most production APIs behind ALBs, CDNs and Envoy speak h2, and CDNs increasingly offer h3. This is the most common reason to pick oha over wrk today. | HTTP/2: nghttp2 (MIT) in non-blocking callback mode, driven by `ae`; one session per connection; `-p N` becomes max concurrent streams; ALPN, or `--h2c` for prior knowledge. HTTP/3: ngtcp2 + nghttp3 (MIT) on OpenSSL 3.5's QUIC API, UDP sockets in the same event loop (wepoll on Windows). No framers of our own. |
 | G20 ✅ P16 | **Millisecond send timers in `-R` mode** (found by P15) | oha schedules in µs | At 1000 req/s, wperfk's corrected p50 is 994 µs against 183 µs uncorrected, and oha reports ~150 µs on the same server: about 0.8 ms of "latency" is the tool's own timer rounding. wrk2 has the same flaw. For a tool whose point is correct latency, this is the most important gap left. | µs deadlines in `ae`: `epoll_pwait2` (Linux ≥ 5.11, ns timeout), kqueue's `timespec`, and on wepoll/older kernels sleep to the last ms then finish with a short spin. Measure the slop itself in a test. |
 | G19 ✅ P17 | **Pipelining only for static requests** | none in class A (wrk needs a script) | `-p` was dropped with any Lua `request()` (warning: "-p ignored"); with `--targets` it did work, but printed the same warning. Pipelined scripted traffic was impossible. | Ask `request()` N times per batch and write the batch at once; keep the batch latency rules wrk2 already has. |
 | G2 ✅ P18 | **No load shapes (only constant `-R`)** | k6, Gatling, Locust, vegeta (pacers) | Step and ramp tests find the knee of the latency curve. That is the most common question a load test answers. | `--stages 30s:100,2m:5000,30s:0` (rate) and the same for `-c` in closed mode. wrk2 schedules per connection (`R/c` per connection), so make the per-connection schedule a function of elapsed time. Phase markers go in `--json` and the time series. |
@@ -113,7 +113,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P20 | Per-target stats in `--json` | G6 | ✅ |
 | P21 | Targets on several origins | G7 | ✅ |
 | P22 | HTTP/2 (h2, h2c) via nghttp2 | G1 | ✅ |
-| P23 | HTTP/3 via ngtcp2 + nghttp3 | G1 | |
+| P23 | HTTP/3 via ngtcp2 + nghttp3 | G1 | ✅ |
 | P24 | Performance pass from the P15 profiles (oha's higher req/s per server core first) | G9 | |
 | later | riscv64 | G17 | |
 | GATF | Shared data, HTML reports, distributed workers, gRPC, WebSocket, config, proxy (see [GATF.md](GATF.md)) | G8, G12–G16, G18 | → GATF |

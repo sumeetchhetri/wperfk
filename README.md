@@ -94,7 +94,6 @@ This is our reading of the licences, not legal advice. If any upstream author se
 
 - **Per-request result logs** (vegeta's gob/CSV stream): these cost memory and I/O at high rates. We keep HdrHistograms, which are fixed-size and exactly mergeable.
 - **Programmatic JS/Go library APIs:** out of scope. Lua is our extension point.
-- **HTTP/3:** planned (P23). HTTP/2 is in since P22.
 
 ## Design
 
@@ -160,6 +159,7 @@ wperfk -t2 -c10 -d10s -m POST --body-file req.json \
 | `-p, --pipeline <N>` | Pipeline N requests per connection, written in one go: works with a static request, `--targets` (N consecutive targets per batch) and a Lua `request()` (called N times per batch). A `request()` that already returns several requests (like `scripts/pipeline.lua`) keeps its own batch, and `-p` is ignored with a warning. With HTTP/2: up to N concurrent streams per connection (default 1) |
 | `--http2` | HTTP/2 over TLS (`https://` URLs), negotiated with ALPN `h2`. A server that does not select `h2` stops the run with exit code 1 (no fallback to HTTP/1.1) |
 | `--h2c` | Cleartext HTTP/2 with prior knowledge (`http://` URLs, also with `--unix-socket`) |
+| `--http3` | HTTP/3 over QUIC (`https://` URLs). Only in builds with HTTP/3 (`wperfk -v` prints the protocols); others exit with code 1 |
 | `--no-keepalive` | Open a new connection for every request (sends `Connection: close` unless you set `Connection`). Not with `-p` |
 | `--source-ip <IPs>` | Bind new connections to these local addresses, round-robin, comma-separated. Each connection uses one of the target's address family. On Linux, `IP_BIND_ADDRESS_NO_PORT` lets one address carry more than 64k connections |
 | `-n, --requests <N>` | Stop after exactly N responses. Without `-d`, there is no time limit |
@@ -256,6 +256,8 @@ wperfk merge --intervals node*.jsonl > combined.jsonl  # --interval-out lines, p
 
 **HTTP/2 notes:** one nghttp2 session per connection. `-p N` keeps up to N streams in flight per connection, fewer if the server's `SETTINGS_MAX_CONCURRENT_STREAMS` is lower (one stream until the server's SETTINGS arrive). Every stream is one request with its own latency, status code and expectations; in `-R` mode a connection's k-th request is due at k/rate, and corrected latency follows the same rule as HTTP/1.1, per stream (a stream starts at its schedule when all streams were busy then). `-B` has no effect. Requests from every source (static, Lua `request()`, `--targets`) are converted from HTTP/1.1 text: `Host` becomes `:authority`, header names are lowercased, and `Connection`, `Keep-Alive`, `Proxy-Connection`, `Transfer-Encoding`, `Upgrade`, `HTTP2-Settings` and `TE` (except `TE: trailers`) are dropped; upgrade and `CONNECT` requests are rejected. Lua `response()` gets lowercase header names, trailers included (e.g. `grpc-status`). A `GOAWAY` finishes the streams the server accepted, then reconnects: a reconnect, not an error (one with an error code also counts a read error); streams above its last stream id are sent again. A stream the server resets (`RST_STREAM`) counts in `errors.reset`. `--no-keepalive` sends one request per connection. `bytes` counts HTTP/2 frames as read (after TLS).
 
+**HTTP/3 notes:** QUIC (ngtcp2, TLS by OpenSSL ≥ 3.5) and HTTP/3 (nghttp3), one connected UDP socket per connection in the same event loop; everything in the HTTP/2 notes applies (streams, request conversion, `response()`, `errors.reset`, GOAWAY). `-p N` is capped by the streams the server allows (`MAX_STREAMS`). A response's latency ends when its last byte arrives. `connect` and `tls` both record the QUIC handshake (one exchange); a failed or timed-out handshake (10 s) is a connect error, as is a server that does not accept `h3`. The server closing the connection cleanly (or its idle timeout, with nothing in flight) is a reconnect. `bytes` counts UDP payloads (QUIC packets). No 0-RTT, connection migration or ECN; packets are at most 1452 bytes.
+
 **`--json` output** (one object, latencies in µs):
 
 ```json
@@ -288,24 +290,28 @@ Each `v*` tag publishes:
 - `wperfk_<version>_checksums.txt`, one `sha256  filename` line per archive (`sha256sum` format).
 - GitHub build-provenance attestations for every archive.
 
-| Platform | Linking | Runs on |
-|---|---|---|
-| Linux | fully static (musl) | any distro, glibc or musl |
-| macOS | OpenSSL 3.5 LTS built from source and linked statically | macOS 11 Big Sur and later |
-| Windows | fully static (MinGW, UCRT) | Windows 10 / Server 2016 and later; system DLLs only |
-| FreeBSD | fully static | FreeBSD 14 and later |
+| Platform | Linking | Runs on | HTTP/3 |
+|---|---|---|---|
+| Linux | fully static (musl; Alpine's OpenSSL 3.5) | any distro, glibc or musl | yes |
+| macOS | OpenSSL 3.5 LTS built from source and linked statically | macOS 11 Big Sur and later | yes |
+| Windows | fully static (MinGW, UCRT; MSYS2's OpenSSL, 4.1 at the time of writing) | Windows 10 / Server 2016 and later; system DLLs only | yes |
+| FreeBSD | fully static (the `openssl` package, 3.5) | FreeBSD 14 and later | yes, if that package installs; not checked |
+
+HTTP/3 is built in when the OpenSSL found at build time is 3.5 or later. The release workflow fails a Linux, macOS or Windows build that lacks it, and `tools/verify-release.sh` checks it again.
 
 Every binary is stripped, and each is smoke-tested before it is packaged. The release stays a draft until every archive passes `tools/verify-release.sh` on a clean runner of its own platform (checksum, version, static/dylib/minimum-OS checks, and a real load run). To dry-run the whole pipeline without publishing, run the `release` workflow manually from the Actions tab.
 
 ## Building from source
 
 ```sh
-git clone --recursive https://github.com/sumeetchhetri/wperfk
+git clone https://github.com/sumeetchhetri/wperfk
 cd wperfk
+git submodule update --init   # not --recursive: deps/*'s own submodules are not needed
 make                      # Linux: needs libssl-dev
 make                      # macOS: needs `brew install openssl@3` (auto-detected)
 make WITH_LUAJIT=/prefix  # optional: use an installed LuaJIT 2.1
-make WITH_OPENSSL=/prefix # optional: use a specific OpenSSL
+make WITH_OPENSSL=/prefix # optional: use a specific OpenSSL (>= 3.5 adds HTTP/3)
+make HTTP3=0              # optional: without HTTP/3 even with OpenSSL >= 3.5 (HTTP3=1 forces it)
 make STATIC=1 VERSION=x.y # release-style build (use Alpine/musl on Linux)
 make check                # unit tests (parsers, thresholds, histogram files, targets/HAR, HTTP/2 requests)
 tests/smoke.sh ./wperfk   # end to end: HTTP, HTTPS, every script in scripts/, the CO correction, HTTP/2 (needs `pip install h2`)
@@ -352,7 +358,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P20 | Per-target statistics: requests, errors and latency per `--targets` entry in `--json` and the `--latency` report; C serves the targets (no Lua call per request) | ✅ done |
 | P21 | Targets on more than one origin: one origin per connection, connections split by targets per origin, http and https mixed, `--resolve` per host | ✅ done |
 | P22 | HTTP/2 via nghttp2: `--http2` (TLS, ALPN) and `--h2c`, `-p` concurrent streams, per-stream latency and CO correction, GOAWAY reconnects, `errors.reset` | ✅ done |
-| P23 | HTTP/3 via ngtcp2 and nghttp3 | planned |
+| P23 | HTTP/3 via ngtcp2 + nghttp3 (`--http3`), built in with OpenSSL ≥ 3.5: every release binary except FreeBSD's is checked to have it | ✅ done |
 | P24 | Performance pass from the P15 profiles | planned |
 
 wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
@@ -374,6 +380,7 @@ wperfk exists because of **wrk** (Will Glozer), **wrk2** (Gil Tene, Mike Barker)
 - the redis `ae` event loop (Salvatore Sanfilippo)
 - llhttp (Fedor Indutny and Node.js contributors)
 - nghttp2 (Tatsuhiro Tsujikawa and contributors), MIT, pinned submodule `deps/nghttp2`; the Makefile builds its library sources directly (no cmake or autotools)
+- ngtcp2 and nghttp3 (Tatsuhiro Tsujikawa and contributors), MIT, pinned submodules `deps/ngtcp2`, `deps/nghttp3`; built the same way, only with HTTP/3
 - LuaJIT (Mike Pall)
 - HdrHistogram C (Michael Barker)
 - TinyMT (Saito & Matsumoto)

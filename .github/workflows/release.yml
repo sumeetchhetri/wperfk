@@ -44,6 +44,7 @@ jobs:
             git config --global --add safe.directory "*"
             make -j4 STATIC=1 VERSION="$VERSION"'
           file wperfk
+          ./wperfk -v | grep -q "HTTP/2, HTTP/3" || { echo "::error::built without HTTP/3"; exit 1; }
 
       # Homebrew's OpenSSL targets the runner's macOS; build our own for 11.0+.
       - name: Cache OpenSSL (macOS)
@@ -59,6 +60,7 @@ jobs:
           set -o pipefail
           tools/build-openssl.sh "$HOME/openssl" "-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
           make -j4 STATIC=1 VERSION="$VERSION" WITH_OPENSSL="$HOME/openssl" 2>&1 | tee build.log
+          ./wperfk -v | grep -q "HTTP/2, HTTP/3" || { echo "::error::built without HTTP/3"; exit 1; }
           if grep -q "built for newer" build.log; then
             echo "::error::linked objects built for a newer macOS than $MACOSX_DEPLOYMENT_TARGET"; exit 1
           fi
@@ -74,9 +76,9 @@ jobs:
 
       - name: Smoke test
         run: |
-          # the HTTP/2 test server needs python3 h2
-          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq python3-h2
-          else python3 -m pip install --user --break-system-packages h2; fi
+          # the HTTP/2 and HTTP/3 test servers need python3 h2 and aioquic
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update -qq && sudo apt-get install -y -qq python3-h2; fi
+          python3 -m pip install --user --break-system-packages h2 aioquic
           tests/smoke.sh ./wperfk
 
       - name: Package
@@ -146,11 +148,13 @@ jobs:
           VERSION=${GITHUB_REF_NAME#v}
           make -j4 STATIC=1 CC=${{ matrix.cc }} VERSION="$VERSION"
           ./wperfk.exe -v
+          ./wperfk.exe -v | grep -q "HTTP/2, HTTP/3" || { echo "::error::built without HTTP/3"; exit 1; }
           OD=$(command -v objdump || command -v llvm-objdump)
           if "$OD" -p wperfk.exe | grep "DLL Name" | grep -iE "libssl|libcrypto|libwinpthread|libgcc|libc\+\+"; then
             echo "::error::wperfk.exe depends on non-system DLLs"; exit 1
           fi
           python -m pip install --break-system-packages h2 || echo "::warning::no h2 module: HTTP/2 smoke tests skipped"
+          python -m pip install --break-system-packages --prefer-binary aioquic || echo "::warning::no aioquic: HTTP/3 smoke tests skipped"
           tests/smoke.sh ./wperfk.exe
           tools/package.sh "$VERSION" windows ${{ matrix.arch }}
 
@@ -177,9 +181,12 @@ jobs:
             set -e
             git config --global --add safe.directory '*'
             VERSION=${GITHUB_REF_NAME#v}
-            gmake -j2 STATIC=1 VERSION="$VERSION"
+            OSSL=; pkg install -y openssl && OSSL=WITH_OPENSSL=/usr/local   # 3.5: adds HTTP/3
+            gmake -j2 STATIC=1 VERSION="$VERSION" $OSSL
             file wperfk
+            ./wperfk -v
             pkg install -y py311-h2 || echo "no py311-h2: HTTP/2 smoke tests skipped"
+            pkg install -y py311-aioquic || echo "no py311-aioquic: HTTP/3 smoke tests skipped"
             bash tests/smoke.sh ./wperfk
             bash tools/package.sh "$VERSION" freebsd amd64
 

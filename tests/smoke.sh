@@ -436,6 +436,13 @@ for bad in "-t1 -c1"; do
   if [ $rc -eq 1 ]; then echo "ok   origins-invalid $bad"; else echo "FAIL origins-invalid $bad rc=$rc"; fail=1; fi
 done
 # P22: HTTP/2. h2server.py needs the Python h2 module (pip install h2).
+cat > "$tmp/h2resp.lua" <<'LUA'
+local n = 0
+response = function(status, headers, body)   -- gRPC-style: grpc-status arrives as a trailer (HTTP/2 and HTTP/3)
+  if status == 200 and headers["grpc-status"] == "0" and headers["content-type"] == "application/json" and #body == 5 then n = n + 1 end
+  if n == 3 then io.stderr:write("H2_RESPONSE_OK\n") end
+end
+LUA
 if $PY -c "import h2" 2>/dev/null; then
   H2C=$((18085+OFF)); H2S=$((18446+OFF)); H2MAX=$((18086+OFF)); H2ALPN=$((18447+OFF))
   $PY tests/h2server.py $H2C </dev/null >/dev/null 2>&1 & q1=$!
@@ -477,13 +484,6 @@ print(b.decode() or '{}')"; }
   then echo "ok   h2c-targets-round-robin"; else echo "FAIL h2c-targets-round-robin"; h2hits $H2C hits; fail=1; fi
   expect h2-cli-request   "$ok200" -t1 -c2 -d1s --http2 -m POST --body-file "$tmp/body" -H "X-Test: 1" -H "Connection: keep-alive" $S/expect-post
   expect h2c-dynamic      "d['errors']['total']==0 and d['requests']>20 and set(d['status_codes'])<={'200','204'}" -t1 -c2 -d1s -p 4 -s scripts/counter.lua --h2c $C/
-  cat > "$tmp/h2resp.lua" <<'LUA'
-local n = 0
-response = function(status, headers, body)   -- gRPC-style: grpc-status arrives as a trailer
-  if status == 200 and headers["grpc-status"] == "0" and headers["content-type"] == "application/json" and #body == 5 then n = n + 1 end
-  if n == 3 then io.stderr:write("H2_RESPONSE_OK\n") end
-end
-LUA
   expect h2c-lua-response "$ok200" -t1 -c2 -d1s -p 4 -s "$tmp/h2resp.lua" --h2c $C/trailers
   grep -q H2_RESPONSE_OK "$tmp/err" || { echo "FAIL h2c-lua-response (trailers)"; cat "$tmp/err"; fail=1; }
   expect h2c-expect-status "rc==3 and d['errors']['mismatch']==d['requests']>0" -t1 -c2 -d1s -p 2 --h2c --expect-status 204 $C/
@@ -511,6 +511,57 @@ LUA
   kill $q1 $q2 $q3 $q4 2>/dev/null
 else
   echo "skip http2 (Python module h2 missing: pip install h2)"
+fi
+
+# P23: HTTP/3, when built in (OpenSSL >= 3.5). h3server.py needs aioquic (pip install aioquic).
+if ! "$BIN" -v 2>/dev/null | grep -q "HTTP/2, HTTP/3"; then
+  "$BIN" -t1 -c1 -d1s --http3 https://localhost:$HTTPS/ >"$tmp/h3.log" 2>&1; rc=$?
+  if [ $rc -eq 1 ] && grep -q "built without HTTP/3" "$tmp/h3.log"; then echo "ok   h3-not-built"
+  else echo "FAIL h3-not-built rc=$rc"; cat "$tmp/h3.log"; fail=1; fi
+  echo "skip http3 (built without HTTP/3)"
+elif $PY -c "import aioquic" 2>/dev/null; then
+  H3=$((18448+OFF)); H3MAX=$((18449+OFF))
+  $PY tests/h3server.py $H3 "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & r1=$!
+  WPK_H3_MAX=4 $PY tests/h3server.py $H3MAX "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & r2=$!
+  sleep 2
+  Q=https://localhost:$H3
+  h3hits() { $PY -c "import urllib.request as u;print(u.urlopen('http://127.0.0.1:$1/__$2').read().decode())"; }
+  ok200="d['errors']['total']==0 and set(d['status_codes'])=={'200'} and d['requests']>0"
+  expect h3-closed        "d['protocol']=='h3' and $ok200 and d['connections_opened']==2 and d['tls_handshakes']==2" -t1 -c2 -d1s --http3 $Q/
+  expect h3-rate          "$ok200 and d['rate_achieved_pct']>=90"          -t1 -c2 -d2s -R200 --http3 $Q/
+  h3hits $H3 reset >/dev/null
+  expect h3-streams       "$ok200 and d['pipeline']==8 and d['requests']>150" -t1 -c2 -d1s -p 8 --http3 $Q/slow
+  if h3hits $H3 hits | $PY -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get('max_streams')==8 else 1)"
+  then echo "ok   h3-streams-concurrent"; else echo "FAIL h3-streams-concurrent"; h3hits $H3 hits; fail=1; fi
+  expect h3-max-streams   "$ok200 and d['requests']>50"                    -t1 -c1 -d1s -p 8 --http3 https://localhost:$H3MAX/slow
+  if h3hits $H3MAX hits | $PY -c "import json,sys; sys.exit(0 if json.load(sys.stdin).get('max_streams')==4 else 1)"
+  then echo "ok   h3-max-streams-respected"; else echo "FAIL h3-max-streams-respected"; h3hits $H3MAX hits; fail=1; fi
+  printf 'GET %s/t-get\n\nPOST %s/expect-post\nX-Test: 1\n@%s\n' $Q $Q "$(native "$tmp/tbody")" > "$tmp/h3targets.txt"
+  h3hits $H3 reset >/dev/null
+  expect h3-targets       "$ok200"                                         -t1 -c2 -d1s -p 4 --http3 --targets "$tmp/h3targets.txt"
+  if h3hits $H3 hits | $PY -c "import json,sys; h=json.load(sys.stdin); a,b=h.get('GET /t-get',0),h.get('POST /expect-post',0); sys.exit(0 if a>0 and b>0 and abs(a-b)<=8 else 1)"
+  then echo "ok   h3-targets-round-robin"; else echo "FAIL h3-targets-round-robin"; h3hits $H3 hits; fail=1; fi
+  expect h3-cli-request   "$ok200" -t1 -c2 -d1s --http3 -m POST --body-file "$tmp/body" -H "X-Test: 1" $Q/expect-post
+  expect h3-lua-response  "$ok200" -t1 -c2 -d1s -p 4 -s "$tmp/h2resp.lua" --http3 $Q/trailers
+  grep -q H2_RESPONSE_OK "$tmp/err" || { echo "FAIL h3-lua-response (trailers)"; cat "$tmp/err"; fail=1; }
+  expect h3-expect-status "rc==3 and d['errors']['mismatch']==d['requests']>0" -t1 -c2 -d1s --http3 --expect-status 204 $Q/
+  expect h3-requests      "d['requests']==50 and d['stopped_by']=='requests'" -t2 -c4 -n 50 -p 8 --http3 $Q/
+  # GOAWAY, then the server closes: reconnects, not errors
+  expect h3-goaway        "$ok200 and d['reconnects']>=d['requests']-2"   -t1 -c2 -d1s -p 8 --http3 $Q/goaway
+  expect h3-rst           "d['requests']==0 and d['errors']['reset']>0 and d['errors']['read']==0" -t1 -c2 -d1s --http3 $Q/rst
+  expect h3-no-keepalive  "$ok200 and d['reconnects']>=d['requests']-2 and d['connections_opened']>=d['requests']" -t1 -c2 -d1s --no-keepalive --http3 $Q/
+  h3hits $H3 reset >/dev/null
+  expect h3-co-corrected  "d['latency']['p99']>=800000 and d['latency']['p90']>=300000 and d['latency_uncorrected']['p99']<300000" \
+         -t1 -c1 -d4s -R100 --http3 $Q/stall
+  expect h3-verify-fail   "d['requests']==0 and d['errors']['connect']>0" -t1 -c1 -d1s --verify --http3 $Q/
+  expect h3-refused       "d['requests']==0 and d['errors']['connect']>0 and d['connections_opened']==0" -t1 -c1 -d1s --http3 https://localhost:$((18450+OFF))/
+  for bad in "--http3 http://127.0.0.1:$H3/" "--http3 --unix-socket $tmp/x.sock $Q/"; do
+    "$BIN" -t1 -c2 -d1s $bad >/dev/null 2>&1; rc=$?
+    if [ $rc -eq 1 ]; then echo "ok   h3-invalid $bad"; else echo "FAIL h3-invalid $bad rc=$rc"; fail=1; fi
+  done
+  kill $r1 $r2 2>/dev/null
+else
+  echo "skip http3 (Python module aioquic missing: pip install aioquic)"
 fi
 
 PROM=$((18990+OFF))

@@ -56,7 +56,7 @@ endif
 
 SRC  := wrk.c net.c ssl.c aprintf.c stats.c script.c units.c \
 		ae.c zmalloc.c url.c tinymt64.c hdr_histogram.c prometheus.c thresholds.c stages.c intervals.c \
-		hreq.c h2.c $(WIN_SRC)
+		hreq.c h2.c h3.c $(WIN_SRC)
 BIN  := wperfk$(EXE)
 
 LLHTTP_OBJ := $(ODIR)/llhttp_api.o $(ODIR)/llhttp_http.o $(ODIR)/llhttp.o
@@ -105,6 +105,31 @@ ifneq ($(WITH_OPENSSL),)
 	LDFLAGS += -L$(WITH_OPENSSL)/lib
 endif
 
+# HTTP/3: ngtcp2 + nghttp3, built in only when OpenSSL >= 3.5 (ngtcp2's crypto
+# backend uses OpenSSL 3.5's QUIC TLS API). HTTP3=0 or 1 overrides the check.
+ifeq ($(origin HTTP3), undefined)
+	HASH  := \#
+	HTTP3 := $(shell printf '$(HASH)include <openssl/opensslv.h>\n$(HASH)if OPENSSL_VERSION_NUMBER < 0x30500000L\n$(HASH)error old\n$(HASH)endif\n' | \
+	           $(CC) $(CFLAGS) -E -x c - >/dev/null 2>&1 && echo 1 || echo 0)
+endif
+ifeq ($(HTTP3),1)
+	NGTCP2  := deps/ngtcp2
+	NGHTTP3 := deps/nghttp3/lib
+	H3_OBJ  := $(patsubst $(NGTCP2)/lib/%.c,$(ODIR)/h3/%.o,$(wildcard $(NGTCP2)/lib/*.c)) \
+	           $(patsubst $(NGHTTP3)/%.c,$(ODIR)/h3/%.o,$(wildcard $(NGHTTP3)/*.c)) \
+	           $(ODIR)/h3/crypto_shared.o $(ODIR)/h3/crypto_ossl.o
+	H3_GEN  := $(ODIR)/h3/ngtcp2/version.h $(ODIR)/h3/nghttp3/version.h $(ODIR)/h3/sfparse/sfparse.h
+	# -isystem: their headers warn under -std=c99 with clang (a C11 typedef redefinition)
+	CFLAGS  += -DHAVE_HTTP3 -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB -isystem $(NGTCP2)/lib/includes \
+	           -isystem $(NGTCP2)/crypto/includes -isystem $(NGHTTP3)/includes -I$(ODIR)/h3
+	OBJ     += $(H3_OBJ)
+	# what their configure scripts find; WORDS_BIGENDIAN from the compiler
+	H3_DEFS := $(NGHTTP2_DEFS) -DHAVE_UNISTD_H
+	ifeq ($(shell echo __BYTE_ORDER__ | $(CC) -E -x c - 2>/dev/null | tail -1),4321)
+		H3_DEFS += -DWORDS_BIGENDIAN
+	endif
+endif
+
 all: $(BIN)
 
 clean:
@@ -116,7 +141,7 @@ $(BIN): $(OBJ)
 	@$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 # Every object depends on every header: struct layouts are shared across files.
-$(OBJ): config.h Makefile $(LUAJIT_DEP) $(wildcard src/*.h) $(NGHTTP2_VER) | $(ODIR)
+$(OBJ): config.h Makefile $(LUAJIT_DEP) $(wildcard src/*.h) $(NGHTTP2_VER) $(H3_GEN) | $(ODIR)
 
 $(ODIR):
 	@mkdir -p $@
@@ -151,15 +176,54 @@ $(ODIR)/llhttp.o: deps/llhttp/llhttp.c deps/llhttp/llhttp.h | $(ODIR)
 $(NGHTTP2)/includes/nghttp2/nghttp2ver.h.in deps/nghttp2/configure.ac:
 	@echo "deps/nghttp2 missing: run git submodule update --init"; exit 1
 
-$(NGHTTP2_VER): $(NGHTTP2)/includes/nghttp2/nghttp2ver.h.in deps/nghttp2/configure.ac
+# A version header from its autotools template: $(call version_h,template,configure.ac)
+define version_h
 	@mkdir -p $(dir $@)
-	@v=$$(sed -n 's/^AC_INIT(\[nghttp2\], \[\([0-9.]*\)\].*/\1/p' deps/nghttp2/configure.ac); \
+	@v=$$(sed -n 's/^AC_INIT(\[[a-z0-9]*\], \[\([0-9.]*\)\].*/\1/p' $2); \
 	 n=$$(echo $$v | awk -F. '{ printf "0x%02x%02x%02x", $$1, $$2, $$3 }'); \
-	 sed -e "s/@PACKAGE_VERSION@/$$v/" -e "s/@PACKAGE_VERSION_NUM@/$$n/" $< > $@
+	 sed -e "s/@PACKAGE_VERSION@/$$v/" -e "s/@PACKAGE_VERSION_NUM@/$$n/" $1 > $@
+endef
+
+$(NGHTTP2_VER): $(NGHTTP2)/includes/nghttp2/nghttp2ver.h.in deps/nghttp2/configure.ac
+	$(call version_h,$<,deps/nghttp2/configure.ac)
 
 $(ODIR)/nghttp2/%.o: $(NGHTTP2)/%.c $(NGHTTP2_VER)
 	@echo CC $<
 	@$(CC) $(CFLAGS) $(NGHTTP2_DEFS) -DBUILDING_NGHTTP2 -w -c -o $@ $<
+
+# HTTP/3 sources (HTTP3=1)
+ifeq ($(HTTP3),1)
+$(NGTCP2)/lib/includes/ngtcp2/version.h.in $(NGHTTP3)/includes/nghttp3/version.h.in:
+	@echo "$@ missing: run git submodule update --init"; exit 1
+endif
+
+$(ODIR)/h3/ngtcp2/version.h: $(NGTCP2)/lib/includes/ngtcp2/version.h.in $(NGTCP2)/configure.ac
+	$(call version_h,$<,$(NGTCP2)/configure.ac)
+
+$(ODIR)/h3/nghttp3/version.h: $(NGHTTP3)/includes/nghttp3/version.h.in deps/nghttp3/configure.ac
+	$(call version_h,$<,deps/nghttp3/configure.ac)
+
+# nghttp3 pins the same sfparse that nghttp2 vendors (identical files): reuse
+# it instead of a nested submodule (deps/nghttp3/lib/sfparse).
+$(ODIR)/h3/sfparse/sfparse.h: $(NGHTTP2)/sfparse.h
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
+$(ODIR)/h3/%.o: $(NGTCP2)/lib/%.c $(H3_GEN)
+	@echo CC $<
+	@$(CC) $(CFLAGS) $(H3_DEFS) -DBUILDING_NGTCP2 -w -c -o $@ $<
+
+$(ODIR)/h3/%.o: $(NGHTTP3)/%.c $(H3_GEN)
+	@echo CC $<
+	@$(CC) $(CFLAGS) $(H3_DEFS) -DBUILDING_NGHTTP3 -w -c -o $@ $<
+
+$(ODIR)/h3/crypto_%.o: $(NGTCP2)/crypto/%.c $(H3_GEN)
+	@echo CC $<
+	@$(CC) $(CFLAGS) $(H3_DEFS) -DBUILDING_NGTCP2 -I$(NGTCP2)/lib -I$(NGTCP2)/crypto -w -c -o $@ $<
+
+$(ODIR)/h3/crypto_ossl.o: $(NGTCP2)/crypto/ossl/ossl.c $(H3_GEN)
+	@echo CC $<
+	@$(CC) $(CFLAGS) $(H3_DEFS) -DBUILDING_NGTCP2 -I$(NGTCP2)/lib -I$(NGTCP2)/crypto -w -c -o $@ $<
 
 # Unit tests (wrk.c is compiled into the test, so link every other object).
 UNIT_BIN := $(ODIR)/unit$(EXE)

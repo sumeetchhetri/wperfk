@@ -41,6 +41,10 @@ ok "archive layout"
 
 v=$("$bin" -v | head -1)
 case "$v" in "wperfk $ver "*) ok "version: $v" ;; *) fail "-v says '$v', want wperfk $ver" ;; esac
+case $plat in   # every verified platform ships HTTP/3 (FreeBSD, tier 2, is not verified here)
+  linux_*|darwin_*|windows_*)
+    "$bin" -v | grep -q "HTTP/2, HTTP/3" && ok "HTTP/3 built in" || fail "built without HTTP/3" ;;
+esac
 
 case $plat in
   linux_*|freebsd_*)
