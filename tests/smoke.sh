@@ -261,6 +261,16 @@ expect stages-rate      "d['mode']=='rate' and [s['requests'] for s in d['stages
        -t1 -c4 --stages 1s:100,1s:100,0s:200,1s:200 --threshold 'achieved>=90%' $B
 expect stages-conns     "d['mode']=='closed' and d['connections']==4 and d['errors']['total']==0 and all(s['requests']>0 for s in d['stages'] if s['duration_s']>0) and d['stages'][1]['achieved_pct'] is None" \
        -t2 --stages 0s:4c,1s:4c,0s:2c,1s:2c $B
+
+# P24: --busy-poll spins before the loop sleeps, but never past a send timer:
+# the rate schedule is still met exactly.
+expect busy-poll-closed "d['errors']['total']==0 and d['requests']>0" -t1 -c2 -d1s --busy-poll 20us $B
+expect busy-poll-rate   "[s['requests'] for s in d['stages']]==[50,100] and d['errors']['total']==0 and d['rate_achieved_pct']>=95" \
+       -t1 -c4 --stages 1s:100,1s:100 --busy-poll 500 $B
+for bad in 20ms x -1; do
+  "$BIN" -t1 -c2 -d1s --busy-poll "$bad" $B >/dev/null 2>&1; rc=$?
+  if [ $rc -eq 1 ]; then echo "ok   busy-poll-invalid $bad"; else echo "FAIL busy-poll-invalid $bad rc=$rc"; fail=1; fi
+done
 if [ "$(uname -s)" = Linux ]; then   # the ramp really closes connections: 6 open, then 2
   "$BIN" -t2 --stages 0s:6c,2s:6c,0s:2c,2s:2c http://127.0.0.1:$HTTP/ >/dev/null 2>&1 & st=$!
   hexport=$(printf '%04X' $HTTP)

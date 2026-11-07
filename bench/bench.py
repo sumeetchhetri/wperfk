@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Benchmark wperfk against other HTTP load generators, and gate CI on wrk/wrk2.
 
-    bench/bench.py [--tools wperfk,wrk,wrk2,oha,vegeta,bombardier,k6] [--scenarios ...]
+    bench/bench.py [--tools wperfk,wperfk-busy,wrk,wrk2,oha,vegeta,bombardier,k6] [--scenarios ...]
                    [--repeat 3] [--duration 10] [--rate 20000] [--gate] [--out results]
 
 Tools are found on PATH, or given as NAME=PATH (e.g. --tools wperfk=./wperfk,wrk=/opt/wrk);
-missing ones are skipped. The server is bench/server (Go, standard library), built on first
+missing ones are skipped. wperfk-busy is wperfk (the same binary unless given) with
+--busy-poll 20us, closed loop only. The server is bench/server (Go, standard library), built on first
 use. On Linux the client and server are pinned to separate CPUs with taskset (--client-cpus,
 --server-cpus; default: client on the last CPU, server on the rest).
 
@@ -19,9 +20,15 @@ Client CPU and peak memory come from wait4(): what the kernel charged the tool, 
 says. When the server is the bottleneck every tool shows similar req/s, so CPU per request is
 the number that separates them.
 
+On one host, a client that sleeps between responses makes the server pay for a cross-CPU
+wakeup per response, so a busier client gets more req/s from the same server (P24: that is
+most of oha's lead). wperfk-busy shows what wperfk gets without that cost.
+
 --gate: throughput against wrk and rate against wrk2 (median of --repeat runs). Exit 1 if
-wperfk's req/s falls below --tolerance x wrk's, its closed-loop CPU per request rises above
-wrk's / --tolerance, or its rate-mode CPU per request above --rate-cpu-budget x wrk2's.
+wperfk's req/s falls below --rps-tolerance x wrk's, its closed-loop CPU per request rises
+above wrk's / --tolerance, or its rate-mode CPU per request above --rate-cpu-budget x wrk2's.
+req/s gets the looser tolerance because it is the noisier number on shared runners (±20% run
+to run, against ±5% for CPU per request).
 That budget is separate because wperfk schedules sends to ~0.1 ms where wrk2 rounds to
 whole milliseconds and sends in bursts: more wakeups, by design (P16).
 """
@@ -34,7 +41,7 @@ SCENARIOS = {
     'conns':      dict(conns=2000, rate=None),
     'latency':    dict(conns=10,   rate=1000),
 }
-TOOLS = ['wperfk', 'wrk', 'wrk2', 'oha', 'vegeta', 'bombardier', 'k6']
+TOOLS = ['wperfk', 'wperfk-busy', 'wrk', 'wrk2', 'oha', 'vegeta', 'bombardier', 'k6']
 
 
 # ---------- parsing helpers
@@ -68,6 +75,11 @@ class Wperfk(Tool):
         j = json.loads(out)
         return dict(requests=j['requests'], rps=j['requests_per_sec'],
                     p50=j['latency']['p50'], p99=j['latency']['p99'])
+
+class WperfkBusy(Wperfk):
+    closed_only = True
+    def argv(self, url, c, d, rate, t, tmp):
+        return super().argv(url, c, d, rate, t, tmp)[:-1] + ['--busy-poll', '20us', url]
 
 class Wrk(Tool):
     closed_only = True
@@ -135,7 +147,7 @@ class K6(Tool):
         return dict(requests=m['http_reqs']['values']['count'], rps=m['http_reqs']['values']['rate'],
                     p50=dur['p(50)'] * 1e3, p99=dur['p(99)'] * 1e3)
 
-ADAPTERS = dict(wperfk=Wperfk, wrk=Wrk, wrk2=Wrk2, oha=Oha, vegeta=Vegeta, bombardier=Bombardier, k6=K6)
+ADAPTERS = dict(wperfk=Wperfk, **{'wperfk-busy': WperfkBusy}, wrk=Wrk, wrk2=Wrk2, oha=Oha, vegeta=Vegeta, bombardier=Bombardier, k6=K6)
 
 
 # ---------- running
@@ -218,7 +230,8 @@ def main():
     ap.add_argument('--client-cpus', default=None, help='e.g. 3 or 2,3')
     ap.add_argument('--server-cpus', default=None, help='e.g. 0-1 as 0,1')
     ap.add_argument('--gate', action='store_true', help='wperfk vs wrk (throughput) and wrk2 (rate)')
-    ap.add_argument('--tolerance', type=float, default=0.90)
+    ap.add_argument('--tolerance', type=float, default=0.90, help='CPU per request vs wrk')
+    ap.add_argument('--rps-tolerance', type=float, default=0.80, help='req/s vs wrk')
     ap.add_argument('--rate-cpu-budget', type=float, default=1.35,
                     help='max rate-mode CPU per request relative to wrk2')
     ap.add_argument('--out', default=None, help='write OUT.md and OUT.json')
@@ -233,7 +246,7 @@ def main():
     tools = []
     for spec in a.tools.split(','):
         name, _, path = spec.partition('=')
-        path = path or shutil.which(name)
+        path = path or shutil.which(name) or (shutil.which('wperfk') if name == 'wperfk-busy' else None)
         if name not in ADAPTERS: sys.exit(f'unknown tool {name}')
         if path: tools.append(ADAPTERS[name](name, path))
         else: print(f'skip {name}: not found', file=sys.stderr)
@@ -274,13 +287,14 @@ def main():
             w, b = median(results[scen]['wperfk'], key), median(results[scen][base], key)
             return (w, b) if w is not None and b is not None else (None, None)
         w, b = ratio('throughput', 'wrk', 'rps')
-        checks.append(('throughput req/s vs wrk', w, b, w is not None and w >= a.tolerance * b))
+        checks.append((f'throughput req/s vs wrk (tolerance {a.rps_tolerance:.2f})', w, b,
+                       w is not None and w >= a.rps_tolerance * b))
         w, b = ratio('throughput', 'wrk', 'cpu_us_per_req')
         checks.append(('throughput CPU µs/req vs wrk', w, b, w is not None and w <= b / a.tolerance))
         w, b = ratio('rate', 'wrk2', 'cpu_us_per_req')
         checks.append((f'rate CPU µs/req vs wrk2 (budget {a.rate_cpu_budget:.2f}×)', w, b,
                        w is not None and w <= b * a.rate_cpu_budget))
-        md += f'\n\n**Gate** (tolerance {a.tolerance:.2f}):\n\n| Check | wperfk | baseline | Result |\n|---|---|---|---|\n'
+        md += f'\n\n**Gate** (CPU tolerance {a.tolerance:.2f}):\n\n| Check | wperfk | baseline | Result |\n|---|---|---|---|\n'
         for name, w, b, ok in checks:
             md += f"| {name} | {fmt(w, 'f2')} | {fmt(b, 'f2')} | {'pass' if ok else 'FAIL'} |\n"
             rc |= 0 if ok else 1

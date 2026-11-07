@@ -3,7 +3,7 @@ import asyncio, json, os, ssl, sys, time
 #   no CERT: h2c (prior knowledge); with CERT: TLS, ALPN h2 (WPK_ALPN=http/1.1: refuses h2)
 #   WPK_H2_MAX=N: SETTINGS_MAX_CONCURRENT_STREAMS
 # Paths like tests/server.py: /, /expect-post, /slow, /stall, /204, /big, /__hits,
-# /__reset, plus /goaway (answer, then GOAWAY and close), /rst (RST_STREAM),
+# /__reset, plus /goaway (answer, then GOAWAY and a lingering close), /rst (RST_STREAM),
 # /trailers (gRPC-style trailers). /__hits also reports max_streams: the most
 # streams seen open at once on one connection.
 import h2.config, h2.connection, h2.events, h2.exceptions, h2.settings, h2.errors
@@ -97,7 +97,13 @@ class P(asyncio.Protocol):
         if path == '/goaway':
             self.respond(sid, 200, b)
             self.c.close_connection(error_code=h2.errors.ErrorCodes.NO_ERROR, last_stream_id=sid)
-            self.flush(); self.closing = True; self.t.close(); return
+            self.flush(); self.closing = True
+            # Lingering close, as nginx does: half-close and drop what the client
+            # still sends until it hangs up. close() with unread data would send an
+            # RST, which can beat the GOAWAY to the client (a write error there).
+            if self.t.can_write_eof(): self.t.write_eof()
+            else: self.t.close()
+            return
         if path == '/rst':
             self.reqs.pop(sid); self.open -= 1
             self.c.reset_stream(sid, error_code=h2.errors.ErrorCodes.INTERNAL_ERROR); return

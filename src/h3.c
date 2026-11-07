@@ -362,7 +362,11 @@ static void arm_timer(connection *c) {
     if (expiry == UINT64_MAX) return;
     uint64_t us = expiry > now ? (expiry - now + 999) / 1000 : 0;
     uint64_t at = now / 1000 + us;
-    if (h->timer_id >= 0 && h->timer_at <= at) return;   // an earlier one is armed
+    if (h->timer_id >= 0) {
+        if (h->timer_at == at) return;
+        // Replace it: a superseded timer would still wake the loop when due.
+        aeDeleteTimeEvent(c->thread->loop, h->timer_id);
+    }
     h->timer_at = at;
     h->timer_id = aeCreateTimeEventUs(c->thread->loop, (long long) us, h3_timer, c, NULL);
 }

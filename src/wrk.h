@@ -65,6 +65,7 @@
 #define OPT_HTTP2      281
 #define OPT_H2C        282
 #define OPT_HTTP3      283
+#define OPT_BUSY_POLL  284
 #define STAGE_TICK_MS  20     // --stages with connections: ramp step
 #define MAX_SOURCE_IPS 64
 #define MAX_RESOLVE    16
@@ -228,6 +229,7 @@ typedef struct connection {
     char    *out;             // bytes for the socket, out_off..out_len still to write
     size_t   out_off, out_len, out_cap;
     bool has_pending;
+    bool send_next;     // a response completed: socket_readable writes the next request
     bool delayed;
     bool caught_up;
     // Internal tracking numbers (used purely for debugging):

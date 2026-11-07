@@ -55,6 +55,7 @@ static struct config {
     stage_plan stages;   // --stages (stages.count 0: none)
     char    *interval_out;
     uint64_t interval_us;   // --interval-out: interval length (0: off)
+    uint64_t busy_poll_us;  // --busy-poll: spin this long before the loop sleeps
     uint64_t stages_origin;
     int      source_count;
     struct sockaddr_storage source[MAX_SOURCE_IPS];
@@ -167,6 +168,9 @@ static void usage() {
            "        --http2            HTTP/2 over TLS (ALPN h2; https URLs)     \n"
            "        --h2c              HTTP/2 cleartext, prior knowledge (http)  \n"
            "        --http3            HTTP/3 over QUIC (https URLs)             \n"
+           "        --busy-poll  <T>   Poll T (e.g. 20us) before sleeping: costs \n"
+           "                           client CPU; on one host, spares the server\n"
+           "                           a wakeup per response (more req/s)       \n"
            "        --stages     <S>   Load shape: DUR:TARGET,... each a linear  \n"
            "                           ramp from the previous target (from 0);  \n"
            "                           0s steps. TARGET is req/s, or connections\n"
@@ -354,6 +358,7 @@ int main(int argc, char **argv) {
     for (uint64_t i = 0; i < cfg.threads; i++) {
         thread *t = &threads[i];
         t->loop        = aeCreateEventLoop(10 + cfg.connections * 3);
+        t->loop->spin_us = (long long) cfg.busy_poll_us;
         t->connections = connections;
         t->throughput = throughput;
         t->stop_at     = stop_at;
@@ -674,6 +679,7 @@ static void close_connection(thread *thread, connection *c) {
     c->in_response = false;
     c->pending     = 0;
     c->written     = 0;
+    c->send_next   = false;
 }
 
 // --stages (connections): open or close connections toward the target. A closing
@@ -1129,7 +1135,7 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
         aeCreateTimeEventUs(loop, time_usec_to_wait, delay_request, c, NULL);
         return AE_NOMORE;
     }
-    aeCreateFileEvent(c->thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
+    socket_writeable(loop, c->fd, c, AE_WRITABLE);
     return AE_NOMORE;
 }
 
@@ -1314,7 +1320,7 @@ static int response_complete(llhttp_t *parser) {
     if (--c->pending == 0) {
         c->has_pending = false;
         c->idle_since  = now;
-        aeCreateFileEvent(thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
+        c->send_next   = true;   // socket_readable writes it, once the parser has returned
     }
 
     // Record if needed, either last in batch or all, depending in cfg:
@@ -1459,13 +1465,15 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
     switch (SOCK(c)->write(c, buf, len, &n)) {
         case OK:    break;
         case ERROR: goto error;
-        case RETRY: return;
+        case RETRY: aeCreateFileEvent(loop, fd, AE_WRITABLE, socket_writeable, c); return;
     }
 
     c->written += n;
     if (c->written == c->length) {
         c->written = 0;
-        aeDeleteFileEvent(loop, fd, AE_WRITABLE);
+        aeDeleteFileEvent(loop, fd, AE_WRITABLE);   // no syscall unless it was watched
+    } else {
+        aeCreateFileEvent(loop, fd, AE_WRITABLE, socket_writeable, c);
     }
 
     return;
@@ -1486,7 +1494,7 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
         switch (SOCK(c)->read(c, &n)) {
             case OK:    break;
             case ERROR: goto error;
-            case RETRY: return;
+            case RETRY: goto send;
         }
 
         if (n == 0) {
@@ -1508,6 +1516,13 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
         c->thread->bytes += n;
     } while (n == RECVBUF && SOCK(c)->readable(c) > 0);
 
+  send:
+    // A response completed: write the next request now rather than wait a loop
+    // pass for writability (two epoll_ctl calls and a wakeup per request).
+    if (c->send_next) {
+        c->send_next = false;
+        if (!loop->stop) socket_writeable(loop, c->fd, c, AE_WRITABLE);
+    }
     return;
 
   error:
@@ -1593,7 +1608,11 @@ static int mux_timer(aeEventLoop *loop, long long id, void *data) {
 
 static void mux_arm(connection *c, uint64_t us) {
     uint64_t at = time_us() + us;
-    if (c->mux_timer_id >= 0 && c->mux_timer_at <= at) return;   // an earlier one is armed
+    if (c->mux_timer_id >= 0) {
+        if (c->mux_timer_at <= at) return;   // an earlier one is armed
+        // Replace the later one: left armed, it would still wake the loop (P24).
+        aeDeleteTimeEvent(c->thread->loop, c->mux_timer_id);
+    }
     c->mux_timer_at = at;
     c->mux_timer_id = aeCreateTimeEventUs(c->thread->loop, us, mux_timer, c, NULL);
 }
@@ -1888,6 +1907,7 @@ static struct option longopts[] = {
     { "http2",          no_argument,       NULL, OPT_HTTP2 },
     { "h2c",            no_argument,       NULL, OPT_H2C },
     { "http3",          no_argument,       NULL, OPT_HTTP3 },
+    { "busy-poll",      required_argument, NULL, OPT_BUSY_POLL },
     { NULL,             0,                 NULL,  0  }
 };
 
@@ -2066,6 +2086,12 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
                 break;
             case OPT_HTTP3:
                 cfg->mux = cfg->http3 = true;
+                break;
+            case OPT_BUSY_POLL:
+                if (scan_time_us(optarg, &cfg->busy_poll_us) || cfg->busy_poll_us > 10000) {
+                    fprintf(stderr, "invalid --busy-poll %s (e.g. 20us, 50; at most 10ms)\n", optarg);
+                    return -1;
+                }
                 break;
             case 'm':
                 cfg->method = optarg;

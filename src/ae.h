@@ -73,7 +73,7 @@ typedef struct aeTimeEvent {
     aeTimeProc *timeProc;
     aeEventFinalizerProc *finalizerProc;
     void *clientData;
-    struct aeTimeEvent *next;
+    struct aeTimeEvent *next; /* only while held back in processTimeEvents */
 } aeTimeEvent;
 
 /* A fired event */
@@ -90,10 +90,12 @@ typedef struct aeEventLoop {
     time_t lastTime;     /* Used to detect system clock skew */
     aeFileEvent *events; /* Registered events */
     aeFiredEvent *fired; /* Fired events */
-    aeTimeEvent *timeEventHead;
+    aeTimeEvent **timers; /* min-heap by deadline */
+    int timers_len, timers_cap;
     int stop;
     void *apidata; /* This is used for polling API specific data */
     aeBeforeSleepProc *beforesleep;
+    long long spin_us; /* poll without blocking this long before sleeping (0 = never) */
 } aeEventLoop;
 
 /* Prototypes */

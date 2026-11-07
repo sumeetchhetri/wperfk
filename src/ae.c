@@ -75,11 +75,13 @@ aeEventLoop *aeCreateEventLoop(int setsize) {
     if (eventLoop->events == NULL || eventLoop->fired == NULL) goto err;
     eventLoop->setsize = setsize;
     eventLoop->lastTime = time(NULL);
-    eventLoop->timeEventHead = NULL;
+    eventLoop->timers = NULL;
+    eventLoop->timers_len = eventLoop->timers_cap = 0;
     eventLoop->timeEventNextId = 0;
     eventLoop->stop = 0;
     eventLoop->maxfd = -1;
     eventLoop->beforesleep = NULL;
+    eventLoop->spin_us = 0;
     if (aeApiCreate(eventLoop) == -1) goto err;
     /* Events with mask == AE_NONE are not set. So let's initialize the
      * vector with it. */
@@ -97,6 +99,8 @@ err:
 }
 
 void aeDeleteEventLoop(aeEventLoop *eventLoop) {
+    for (int i = 0; i < eventLoop->timers_len; i++) zfree(eventLoop->timers[i]);
+    zfree(eventLoop->timers);
     aeApiFree(eventLoop);
     zfree(eventLoop->events);
     zfree(eventLoop->fired);
@@ -116,7 +120,8 @@ int aeCreateFileEvent(aeEventLoop *eventLoop, int fd, int mask,
     }
     aeFileEvent *fe = &eventLoop->events[fd];
 
-    if (aeApiAddEvent(eventLoop, fd, mask) == -1)
+    /* Already watched for these: only the handler changes, no syscall. */
+    if ((fe->mask & mask) != mask && aeApiAddEvent(eventLoop, fd, mask) == -1)
         return AE_ERR;
     fe->mask |= mask;
     if (mask & AE_READABLE) fe->rfileProc = proc;
@@ -132,7 +137,7 @@ void aeDeleteFileEvent(aeEventLoop *eventLoop, int fd, int mask)
     if (fd >= eventLoop->setsize) return;
     aeFileEvent *fe = &eventLoop->events[fd];
 
-    if (fe->mask == AE_NONE) return;
+    if (!(fe->mask & mask)) return;   /* not watched for these: no syscall */
     fe->mask = fe->mask & (~mask);
     if (fd == eventLoop->maxfd && fe->mask == AE_NONE) {
         /* Update the max fd */
@@ -169,6 +174,61 @@ long long aeNowUs(void) {
 #endif
 }
 
+/* Timers live in a binary min-heap ordered by (deadline, id): O(log n) to add
+ * or fire, O(1) to find the next. (The list this replaces was searched in full
+ * per loop pass, and rescanned from its head after every timer that fired:
+ * with a timer per connection in -R mode that grew with the connections.) */
+static int te_before(const aeTimeEvent *a, const aeTimeEvent *b) {
+    return a->when_us != b->when_us ? a->when_us < b->when_us : a->id < b->id;
+}
+
+static void te_up(aeEventLoop *el, int i) {
+    aeTimeEvent *te = el->timers[i];
+    while (i > 0) {
+        int parent = (i - 1) / 2;
+        if (!te_before(te, el->timers[parent])) break;
+        el->timers[i] = el->timers[parent];
+        i = parent;
+    }
+    el->timers[i] = te;
+}
+
+static void te_down(aeEventLoop *el, int i) {
+    aeTimeEvent *te = el->timers[i];
+    for (;;) {
+        int child = 2 * i + 1;
+        if (child >= el->timers_len) break;
+        if (child + 1 < el->timers_len && te_before(el->timers[child + 1], el->timers[child])) child++;
+        if (!te_before(el->timers[child], te)) break;
+        el->timers[i] = el->timers[child];
+        i = child;
+    }
+    el->timers[i] = te;
+}
+
+static int te_push(aeEventLoop *el, aeTimeEvent *te) {
+    if (el->timers_len == el->timers_cap) {
+        int cap = el->timers_cap ? el->timers_cap * 2 : 64;
+        aeTimeEvent **t = zrealloc(el->timers, sizeof(*t) * (size_t) cap);
+        if (t == NULL) return AE_ERR;
+        el->timers = t;
+        el->timers_cap = cap;
+    }
+    el->timers[el->timers_len++] = te;
+    te_up(el, el->timers_len - 1);
+    return AE_OK;
+}
+
+static aeTimeEvent *te_remove(aeEventLoop *el, int i) {   /* i: heap index */
+    aeTimeEvent *te = el->timers[i];
+    if (--el->timers_len > i) {
+        el->timers[i] = el->timers[el->timers_len];
+        te_up(el, i);
+        te_down(el, i);
+    }
+    return te;
+}
+
 long long aeCreateTimeEventUs(aeEventLoop *eventLoop, long long microseconds,
         aeTimeProc *proc, void *clientData,
         aeEventFinalizerProc *finalizerProc)
@@ -183,8 +243,10 @@ long long aeCreateTimeEventUs(aeEventLoop *eventLoop, long long microseconds,
     te->timeProc = proc;
     te->finalizerProc = finalizerProc;
     te->clientData = clientData;
-    te->next = eventLoop->timeEventHead;
-    eventLoop->timeEventHead = te;
+    if (te_push(eventLoop, te) != AE_OK) {
+        zfree(te);
+        return AE_ERR;
+    }
     return id;
 }
 
@@ -197,97 +259,60 @@ long long aeCreateTimeEvent(aeEventLoop *eventLoop, long long milliseconds,
 
 int aeDeleteTimeEvent(aeEventLoop *eventLoop, long long id)
 {
-    aeTimeEvent *te, *prev = NULL;
-
-    te = eventLoop->timeEventHead;
-    while(te) {
-        if (te->id == id) {
-            if (prev == NULL)
-                eventLoop->timeEventHead = te->next;
-            else
-                prev->next = te->next;
+    for (int i = 0; i < eventLoop->timers_len; i++) {   /* rare: a linear find */
+        if (eventLoop->timers[i]->id == id) {
+            aeTimeEvent *te = te_remove(eventLoop, i);
             if (te->finalizerProc)
                 te->finalizerProc(eventLoop, te->clientData);
             zfree(te);
             return AE_OK;
         }
-        prev = te;
-        te = te->next;
     }
     return AE_ERR; /* NO event with the specified ID found */
 }
 
-/* Search the first timer to fire.
- * This operation is useful to know how many time the select can be
- * put in sleep without to delay any event.
- * If there are no timers NULL is returned.
- *
- * Note that's O(N) since time events are unsorted.
- * Possible optimizations (not needed by Redis so far, but...):
- * 1) Insert the event in order, so that the nearest is just the head.
- *    Much better but still insertion or deletion of timers is O(N).
- * 2) Use a skiplist to have this operation as O(1) and insertion as O(log(N)).
- */
+/* The first timer to fire, or NULL if there are none. */
 static aeTimeEvent *aeSearchNearestTimer(aeEventLoop *eventLoop)
 {
-    aeTimeEvent *te = eventLoop->timeEventHead;
-    aeTimeEvent *nearest = NULL;
-
-    while(te) {
-        if (!nearest || te->when_us < nearest->when_us)
-            nearest = te;
-        te = te->next;
-    }
-    return nearest;
+    return eventLoop->timers_len ? eventLoop->timers[0] : NULL;
 }
 
-/* Process time events */
+/* Process time events: every timer due within AE_TIMER_WINDOW_US, in deadline
+ * order. Timers added or re-armed by the callbacks wait for the next pass (as in
+ * the list version, which skipped ids above the pass's first one), so a 0 ms
+ * re-arm cannot loop forever. */
 static int processTimeEvents(aeEventLoop *eventLoop) {
     int processed = 0;
-    aeTimeEvent *te;
-    long long maxId;
-    /* The clock is monotonic: no wall-clock skew to compensate for. Read it
-     * once per pass, and again only after a callback ran (with one timer per
-     * connection, a clock read per scanned timer dominated the cost). */
+    long long maxId = eventLoop->timeEventNextId - 1;
+    aeTimeEvent *later = NULL;   /* held back for the next pass, linked by next */
+    /* The clock is monotonic: read it once per pass, and again only after a
+     * callback ran. */
     long long now = aeNowUs();
-    te = eventLoop->timeEventHead;
-    maxId = eventLoop->timeEventNextId-1;
-    while(te) {
-        long long id;
 
-        if (te->id > maxId) {
-            te = te->next;
+    while (eventLoop->timers_len && now + AE_TIMER_WINDOW_US >= eventLoop->timers[0]->when_us) {
+        aeTimeEvent *te = te_remove(eventLoop, 0);
+        if (te->id > maxId) {   /* created during this pass */
+            te->next = later;
+            later = te;
             continue;
         }
-        if (now + AE_TIMER_WINDOW_US >= te->when_us) {
-            int retval;
-
-            id = te->id;
-            retval = te->timeProc(eventLoop, id, te->clientData);
-            processed++;
-            /* After an event is processed our time event list may
-             * no longer be the same, so we restart from head.
-             * Still we make sure to don't process events registered
-             * by event handlers itself in order to don't loop forever.
-             * To do so we saved the max ID we want to handle.
-             *
-             * FUTURE OPTIMIZATIONS:
-             * Note that this is NOT great algorithmically. Redis uses
-             * a single time event so it's not a problem but the right
-             * way to do this is to add the new elements on head, and
-             * to flag deleted elements in a special way for later
-             * deletion (putting references to the nodes to delete into
-             * another linked list). */
-            if (retval != AE_NOMORE) {
-                te->when_us = aeNowUs() + (long long) retval * 1000;
-            } else {
-                aeDeleteTimeEvent(eventLoop, id);
-            }
-            te = eventLoop->timeEventHead;
-            now = aeNowUs();
+        int retval = te->timeProc(eventLoop, te->id, te->clientData);
+        processed++;
+        now = aeNowUs();
+        if (retval != AE_NOMORE) {
+            te->when_us = now + (long long) retval * 1000;
+            te->next = later;
+            later = te;
         } else {
-            te = te->next;
+            if (te->finalizerProc)
+                te->finalizerProc(eventLoop, te->clientData);
+            zfree(te);
         }
+    }
+    while (later) {
+        aeTimeEvent *te = later;
+        later = te->next;
+        if (te_push(eventLoop, te) != AE_OK) zfree(te);   /* out of memory: drop it */
     }
     return processed;
 }
@@ -345,7 +370,24 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags)
             }
         }
 
-        numevents = aeApiPoll(eventLoop, tvp);
+        numevents = 0;
+        if (eventLoop->spin_us > 0 && (!tvp || tvp->tv_sec || tvp->tv_usec)) {
+            /* Spin before sleeping: an idle wait would make whoever writes to
+             * us next pay for a cross-CPU wakeup (see --busy-poll). */
+            struct timeval zero = { 0, 0 };
+            long long now = aeNowUs(), end = now + eventLoop->spin_us;
+            if (shortest && shortest->when_us < end) end = shortest->when_us;
+            while ((numevents = aeApiPoll(eventLoop, &zero)) == 0 &&
+                   (now = aeNowUs()) < end && !eventLoop->stop)
+                ;
+            if (numevents == 0 && shortest) {
+                long long left = shortest->when_us - now;
+                if (left < 0) left = 0;
+                tv.tv_sec = left / 1000000;
+                tv.tv_usec = left % 1000000;
+            }
+        }
+        if (numevents == 0) numevents = aeApiPoll(eventLoop, tvp);
         for (j = 0; j < numevents; j++) {
             aeFileEvent *fe = &eventLoop->events[eventLoop->fired[j].fd];
             int mask = eventLoop->fired[j].mask;

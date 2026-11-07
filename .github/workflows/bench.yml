@@ -43,7 +43,7 @@ jobs:
         run: |
           B=ext/bin
           python3 bench/bench.py --repeat ${{ inputs.repeat }} --duration ${{ inputs.duration }} --rate ${{ inputs.rate }} \
-            --tools wperfk=./wperfk,wrk=ext/wrk/wrk,wrk2=ext/wrk2/wrk,oha=$B/oha,vegeta=$B/vegeta,bombardier=$B/bombardier,k6=$B/k6 \
+            --tools wperfk=./wperfk,wperfk-busy=./wperfk,wrk=ext/wrk/wrk,wrk2=ext/wrk2/wrk,oha=$B/oha,vegeta=$B/vegeta,bombardier=$B/bombardier,k6=$B/k6 \
             --out bench-results
       - uses: actions/upload-artifact@v4
         if: always()

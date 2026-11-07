@@ -57,6 +57,10 @@ static void test_scan_units(void) {
     CHECK(scan(scan_metric, "1q", &n));
     CHECK(scan(scan_metric, "18446744073709551615k", &n));    // would wrap
     CHECK(scan(scan_time, "307445734561825861h", &n));
+    CHECK(!scan(scan_time_us, "20", &n) && n == 20);       // --busy-poll: bare = us
+    CHECK(!scan(scan_time_us, "20us", &n) && n == 20);
+    CHECK(!scan(scan_time_us, "2ms", &n) && n == 2000);
+    CHECK(scan(scan_time_us, "2m", &n));
 }
 
 static void test_expect_status(void) {
@@ -527,6 +531,51 @@ static void test_timer_precision(void) {
     CHECK(median <= limit);
 }
 
+// P24: the timer heap. 500 timers with scrambled deadlines fire in deadline
+// order; a deleted one never fires; a timer created by a callback waits for the
+// next pass; a 0 ms re-arm runs once per pass, not forever.
+static long long heap_last, heap_order_bad;
+static int heap_fired, heap_rearms, heap_child_pass, heap_pass;
+static long long heap_victim;
+static int heap_t(aeEventLoop *l, long long id, void *d) {
+    long long due = (long long) (intptr_t) d;
+    if (due < heap_last) heap_order_bad++;
+    heap_last = due;
+    if (id == heap_victim) heap_order_bad += 1000;   // deleted: must not fire
+    if (++heap_fired == 499) aeStop(l);
+    return AE_NOMORE;
+}
+static int heap_child(aeEventLoop *l, long long id, void *d) { heap_child_pass = heap_pass; return AE_NOMORE; }
+static int heap_parent(aeEventLoop *l, long long id, void *d) {
+    aeCreateTimeEventUs(l, 0, heap_child, NULL, NULL);   // due now: still the next pass
+    return AE_NOMORE;
+}
+static int heap_rearm(aeEventLoop *l, long long id, void *d) { return ++heap_rearms < 3 ? 0 : AE_NOMORE; }
+static void test_timer_heap(void) {
+    aeEventLoop *loop = aeCreateEventLoop(16);
+    long long base = 2000;
+    for (int i = 0; i < 500; i++) {
+        long long us = base + (long long) ((i * 7919) % 500) * 400;   // a permutation, 400 us apart
+        long long id = aeCreateTimeEventUs(loop, us, heap_t, (void *) (intptr_t) us, NULL);
+        if (i == 250) heap_victim = id;
+    }
+    CHECK(aeDeleteTimeEvent(loop, heap_victim) == AE_OK);
+    CHECK(aeDeleteTimeEvent(loop, heap_victim) == AE_ERR);
+    heap_last = 0; heap_order_bad = 0; heap_fired = 0;
+    aeMain(loop);
+    CHECK(heap_fired == 499 && heap_order_bad == 0);
+    CHECK(loop->timers_len == 0);
+
+    heap_child_pass = -1; heap_rearms = 0;
+    aeCreateTimeEventUs(loop, 0, heap_parent, NULL, NULL);
+    aeCreateTimeEventUs(loop, 0, heap_rearm, NULL, NULL);
+    for (heap_pass = 1; heap_pass <= 4; heap_pass++) aeProcessEvents(loop, AE_TIME_EVENTS | AE_DONT_WAIT);
+    CHECK(heap_child_pass == 2);   // created in pass 1, ran in pass 2
+    CHECK(heap_rearms == 3);       // passes 1, 2, 3
+    CHECK(loop->timers_len == 0);
+    aeDeleteEventLoop(loop);
+}
+
 static bool close_to(double a, double b, double tol) { return fabs(a - b) <= tol; }
 
 static void test_stages(void) {
@@ -756,6 +805,7 @@ int main(int argc, char **argv) {
     wpk_net_init();   // timeBeginPeriod(1), as wperfk's main does
 #endif
     test_timer_precision();
+    test_timer_heap();
     test_targets(dir);
     test_target_batches();
     test_origin_split();
