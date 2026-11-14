@@ -1,0 +1,14 @@
+{
+  "name": "wperfk",
+  "short_name": "wperfk",
+  "description": "wrk and wrk2 in one static binary for every OS: CO-correct latency, HTTP/1.1, HTTP/2 and HTTP/3",
+  "start_url": ".",
+  "scope": ".",
+  "display": "browser",
+  "background_color": "#0E1726",
+  "theme_color": "#0E1726",
+  "icons": [
+    { "src": "img/brand/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "img/brand/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

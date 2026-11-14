@@ -1,0 +1,100 @@
+name: docs-site
+
+# Builds the Docusaurus site in website/ on every PR that can change it, and deploys it to GitHub Pages on push to main
+# and on a release tag (v*). A released docs version (website/versions.json) is built from the docs at the newest tag of
+# its line (see website/scripts/prepare.mjs). A broken link or anchor fails the build. Not part of the C build.
+# One-time setup: Settings -> Pages -> Source: GitHub Actions. Optional repository variable WPERFK_SITE_CNAME for a
+# custom domain.
+on:
+  pull_request:
+    paths:
+      - 'website/**'
+      - 'docs/**'
+      - 'README.md'
+      - '.github/workflows/docs-site.yml'
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PRs: one build per PR, newer pushes cancel older ones. Deploys: one at a time, never cancelled mid-deploy.
+  group: docs-site-${{ github.event_name == 'pull_request' && github.ref || 'deploy' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # A tag push rebuilds the site from the default branch, never from the tagged commit, so tagging an older
+          # commit can't roll the live site back. The tag's docs reach the site through the version snapshot.
+          ref: ${{ startsWith(github.ref, 'refs/tags/') && github.event.repository.default_branch || '' }}
+          fetch-depth: 0 # tags: released docs versions and the newest release for the Downloads page
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Configure Pages (deploys only)
+        id: pages
+        if: github.event_name != 'pull_request'
+        uses: actions/configure-pages@v5
+
+      - name: Install
+        working-directory: website
+        run: npm ci
+
+      - name: Unit tests (link rewriting, versions, settings)
+        working-directory: website
+        run: npm test
+
+      - name: Build
+        working-directory: website
+        env:
+          PAGES_ORIGIN: ${{ steps.pages.outputs.origin }}
+          PAGES_BASE_PATH: ${{ steps.pages.outputs.base_path }}
+          WPERFK_SITE_CNAME: ${{ vars.WPERFK_SITE_CNAME }}
+        run: |
+          # Deploys take the URL Pages reports (custom domain included); PR builds use the config defaults.
+          if [ -n "$PAGES_ORIGIN" ]; then
+            export WPERFK_SITE_URL="$PAGES_ORIGIN"
+            export WPERFK_SITE_BASE="${PAGES_BASE_PATH}/"
+          fi
+          # The Downloads page names the newest release tag, if there is one (else the config default).
+          latest=$(node scripts/latest-release.mjs $(git tag --list 'v[0-9]*') || true)
+          if [ -n "$latest" ]; then
+            export WPERFK_RELEASE_VERSION="$latest"
+          fi
+          start=$(date +%s)
+          npm run build
+          echo "built in $(( $(date +%s) - start ))s, $(du -sh build | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the site (deploys only)
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: website/build
+
+  deploy:
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

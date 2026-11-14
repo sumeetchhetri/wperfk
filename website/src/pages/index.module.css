@@ -1,0 +1,57 @@
+.hero {
+  background: var(--wperfk-hero-bg);
+  padding: 4rem 0 3rem;
+}
+.title {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  font-size: 3.5rem;
+  letter-spacing: -0.02em;
+  margin-bottom: 1rem;
+}
+.mark {
+  width: 4.5rem;
+  height: 4.5rem;
+}
+.lead {
+  font-size: 1.25rem;
+  max-width: 46rem;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin-top: 1.5rem;
+}
+.section {
+  padding: 2.5rem 0 1rem;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: 1rem;
+}
+.card {
+  border: 1px solid var(--wperfk-card-border);
+  border-radius: 8px;
+  padding: 1rem 1.25rem;
+  display: flex;
+  flex-direction: column;
+}
+.card p {
+  flex: 1;
+}
+.tableWrap {
+  overflow-x: auto;
+}
+.table {
+  display: table;
+  width: 100%;
+}
+.table th[scope='row'] {
+  white-space: nowrap;
+}
+.card code {
+  white-space: nowrap;
+}

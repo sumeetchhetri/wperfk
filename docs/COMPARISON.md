@@ -1,3 +1,10 @@
+---
+title: Comparison with other tools
+sidebar_label: Comparison
+sidebar_position: 6
+description: wperfk next to wrk, wrk2, oha, vegeta, k6, Gatling, Locust and JMeter - feature matrix, gap analysis, roadmap and measurements.
+---
+
 # wperfk compared with other load-testing tools
 
 Status as of November 2026. This compares wperfk `0.1.0-dev` (written after P11, updated as each phase lands) with the tools people actually pick between. Facts about other tools come from their current docs and releases; "?" means not verified.
@@ -115,6 +122,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P22 | HTTP/2 (h2, h2c) via nghttp2 | G1 | ✅ |
 | P23 | HTTP/3 via ngtcp2 + nghttp3 | G1 | ✅ |
 | P24 | Performance pass: no `epoll_ctl` per request, timer heap, `--busy-poll`, gate req/s tolerance | G9 | ✅ |
+| P25 | Website and documentation ([sumeetchhetri.github.io/wperfk](https://sumeetchhetri.github.io/wperfk/)) | | ✅ |
 | later | riscv64 | G17 | |
 | GATF | Shared data, HTML reports, distributed workers, gRPC, WebSocket, config, proxy (see [GATF.md](GATF.md)) | G8, G12–G16, G18 | → GATF |
 

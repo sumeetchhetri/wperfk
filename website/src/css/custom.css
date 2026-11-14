@@ -1,0 +1,55 @@
+/* Site theme. Brand colours: ink #0E1726 (shared with GATF), signal #C2410C, signal on dark #FB923C, paper #F3F5F9.
+   The --ifm-color-primary-* shades are signal mixed with black (dark 10 %, darker 15 %, darkest 30 %) and white
+   (light 10 %, lighter 15 %, lightest 30 %). Contrast (WCAG): link text = primary-darkest #882e08 on white
+   8.6:1; white on signal 5.2:1 (primary buttons, light); ink on signal on dark
+   7.9:1 (primary buttons and links, dark). System font stacks only: no web fonts are fetched. */
+:root {
+  --wperfk-ink: #0e1726;
+  --wperfk-paper: #f3f5f9;
+  --wperfk-signal: #c2410c;
+  --wperfk-signal-on-dark: #fb923c;
+
+  --ifm-color-primary: #c2410c;
+  --ifm-color-primary-dark: #af3a0b;
+  --ifm-color-primary-darker: #a5370a;
+  --ifm-color-primary-darkest: #882e08;
+  --ifm-color-primary-light: #c85424;
+  --ifm-color-primary-lighter: #cb5e30;
+  --ifm-color-primary-lightest: #d47a55;
+  --ifm-link-color: var(--ifm-color-primary-darkest);
+  --ifm-font-family-base: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+  --ifm-font-family-monospace: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace;
+  --ifm-code-font-size: 92%;
+  --ifm-footer-background-color: var(--wperfk-ink);
+  --wperfk-hero-bg: var(--wperfk-paper);
+  --wperfk-card-border: var(--ifm-color-emphasis-300);
+}
+
+html[data-theme='dark'] {
+  --ifm-color-primary: #fb923c;
+  --ifm-color-primary-dark: #e28336;
+  --ifm-color-primary-darker: #d57c33;
+  --ifm-color-primary-darkest: #b0662a;
+  --ifm-color-primary-light: #fb9d50;
+  --ifm-color-primary-lighter: #fca259;
+  --ifm-color-primary-lightest: #fcb376;
+  --ifm-link-color: var(--ifm-color-primary);
+  --ifm-background-color: var(--wperfk-ink);
+  --ifm-navbar-background-color: var(--wperfk-ink);
+  --ifm-footer-background-color: var(--wperfk-ink);
+  --wperfk-hero-bg: #131f33;
+}
+
+.button--primary,
+.button--primary:hover {
+  color: #ffffff;
+}
+html[data-theme='dark'] .button--primary,
+html[data-theme='dark'] .button--primary:hover {
+  color: var(--wperfk-ink);
+}
+
+/* Wide reference tables (options, JSON fields) scroll instead of squeezing their first column. */
+.markdown table code {
+  white-space: nowrap;
+}

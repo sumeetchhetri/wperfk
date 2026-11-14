@@ -1,3 +1,5 @@
+<img src="website/static/img/brand/wperfk-mark.svg" alt="" width="72" height="72">
+
 # wperfk
 
 [![ci](https://github.com/sumeetchhetri/wperfk/actions/workflows/ci.yml/badge.svg)](https://github.com/sumeetchhetri/wperfk/actions/workflows/ci.yml)
@@ -12,6 +14,8 @@ wperfk brings together the best of the four tools most engineers reach for:
 - **[vegeta](https://github.com/tsenart/vegeta)**: target files, flexible rates, portable results that merge across machines.
 
 Existing wrk/wrk2 Lua scripts run unmodified.
+
+**Documentation: [sumeetchhetri.github.io/wperfk](https://sumeetchhetri.github.io/wperfk/)**: getting started, concepts, how-to guides and the full reference, also readable here in [`docs/`](docs/intro.md).
 
 > **Status: alpha.** The first roadmap (P0–P11) is complete: wrk and wrk2 modes in one binary, the combined Lua API, autocannon/vegeta-style options, `--json` for [GATF](https://github.com/sumeetchhetri/gatf), native Windows builds, package managers, HAR import, Prometheus and llhttp. The second (P12 onwards) closes the gaps found by comparing wperfk with k6, oha and others. See the [roadmap](#roadmap).
 
@@ -363,6 +367,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P22 | HTTP/2 via nghttp2: `--http2` (TLS, ALPN) and `--h2c`, `-p` concurrent streams, per-stream latency and CO correction, GOAWAY reconnects, `errors.reset` | ✅ done |
 | P23 | HTTP/3 via ngtcp2 + nghttp3 (`--http3`), built in with OpenSSL ≥ 3.5: every release binary except FreeBSD's is checked to have it | ✅ done |
 | P24 | Performance pass: writes without `epoll_ctl` churn (4 calls per request in wrk and wrk2, now 2 per connection), a timer heap instead of wrk's list, `--busy-poll` for same-host benchmarks, and the bench gate's req/s tolerance split from CPU's | ✅ done |
+| P25 | Website and documentation: a Docusaurus site built from `docs/` (guides, concepts, how-tos, full reference, downloads, benchmarks, release notes), the wperfk logo, and a Pages workflow | ✅ done |
 
 wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
 
@@ -374,7 +379,6 @@ How wperfk compares with k6, Gatling, Locust, oha, vegeta and others, and why th
 - **Windows throughput will be lower than Linux** on the same hardware. For high connection counts, widen the ephemeral port range: `netsh int ipv4 set dynamicport tcp start=10000 num=55535`. wepoll relies on the undocumented AFD interface, as libuv does.
 - **On Windows, output uses CRLF line endings,** including `--json`. It is still valid JSON.
 - **Windows named pipes are not supported.** `--unix-socket` uses AF_UNIX, which Windows supports from Windows 10 1803.
-- **A server that closes an idle keep-alive connection** is counted as a read error, as in wrk.
 
 ## Credits
 

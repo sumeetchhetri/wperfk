@@ -1,3 +1,9 @@
+---
+title: GATF integration
+sidebar_position: 7
+description: wperfk as the load engine of GATF - the scope split, the integration contract, and the GATF-side work items.
+---
+
 # wperfk in GATF: scope split and integration contract
 
 wperfk is GATF's default load engine (`perfConfig.type: wperfk`, run through `WrkTestCaseExecutor` behind the `PerfEngine` SPI). This document is for whoever builds the GATF side. It says what wperfk does and will do, what GATF does instead, and the exact interface between them.
