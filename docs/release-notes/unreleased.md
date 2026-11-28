@@ -1,7 +1,7 @@
 ---
 title: Next release (unreleased)
 sidebar_position: 1
-description: What is on main since 0.1-alpha - the second roadmap, P12 to P25.
+description: What is on main since 0.1-alpha - the second roadmap, P12 to P26.
 ---
 
 # Next release (unreleased)
@@ -37,6 +37,12 @@ Everything on `main` since [0.1-alpha](0.1-alpha.md): the second roadmap, which 
 
 - **Tests** (P13): a stalling server that proves the CO correction, unit tests (`make check`), libFuzzer targets for every input parser in CI.
 
+## Scheduling (P26)
+
+- **Plain `-R` uses the run-wide schedule** that `--stages` uses: requests are evenly spaced from the first one, and all connections open at once. wrk2's 5 ms connection stagger is gone, so many connections reach the rate immediately (1000 connections on one thread took 5 s before).
+- **No calibration**: wrk2's histogram reset 10 s into a plain `-R` run is gone. Latency, counts and interval lines cover the same requests. Use `--warmup` to exclude a start-up.
+- **Every connection opens**: a `-c` that is not a multiple of `-t` used to drop the remainder (as wrk and wrk2 do); it is now spread over the threads.
+
 ## Documentation
 
 - **Website** (P25): this site, with guides, concepts, how-tos and a full reference, built from `docs/`.
@@ -47,3 +53,5 @@ Everything on `main` since [0.1-alpha](0.1-alpha.md): the second roadmap, which 
 - `--hist-out` files from 0.1-alpha merge with new ones.
 - A server's idle close no longer counts as a read error, so error counts against such servers drop.
 - Rate-mode latency on fast servers is lower than 0.1-alpha's (and wrk2's): the client's timer granularity is no longer counted.
+- Plain `-R` latency now includes the first 10 s of a run; add `--warmup 10s` to compare with 0.1-alpha or wrk2 results. Rate-mode client CPU is higher at low rates (evenly spaced sends wake the client once per request).
+- `-c` not a multiple of `-t` now opens all `-c` connections.

@@ -35,7 +35,7 @@ CI runs this on every push. It fails (exit 1) when, as medians of `--repeat` run
 |---|---|
 | Closed-loop req/s vs wrk | Below `--rps-tolerance` (default 0.80) × wrk's |
 | Closed-loop CPU per request vs wrk | Above wrk's ÷ `--tolerance` (default 0.90) |
-| Rate-mode CPU per request vs wrk2 | Above `--rate-cpu-budget` (default 1.35) × wrk2's |
+| Rate-mode CPU per request vs wrk2 | Above `--rate-cpu-budget` (default 1.6) × wrk2's |
 
 Requests per second has the looser tolerance because it is the noisier number on shared runners.
 

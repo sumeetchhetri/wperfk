@@ -48,6 +48,6 @@ description: The JSON lines written by --interval-out and wperfk merge --interva
 - A response belongs to the interval in which it **completed**.
 - Every interval gets a line, even an empty one, so a missing index means a writer fell behind or stopped.
 - Each line is flushed when its interval ends, so a reader can tail the file while the run goes on.
-- The lines add up exactly to the run's totals and latency histogram, except that a plain `-R` run longer than 10 s drops its first 10 s from the final histogram (calibration) but not from the lines.
+- The lines add up exactly to the run's totals and latency histogram.
 - To merge lines (from several nodes, or several intervals into a longer period): add `requests`, `bytes`, `errors`, `status_codes`, `count`, and the `counts` pairs with the same index; then read percentiles from the summed buckets. Never average percentiles. `wperfk merge --intervals` does this for lines with the same `interval`.
 - Keys may appear in any order, and later versions may add keys: readers should ignore keys they don't know. wperfk's own reader does both.

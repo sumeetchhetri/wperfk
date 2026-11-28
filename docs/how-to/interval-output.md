@@ -52,7 +52,7 @@ jq -r '[.interval, .requests, .errors.total, .latency.p50, .latency.p99] | @csv'
 
 ## Exact sums
 
-The lines add up exactly to the run: their counts to the totals, and their histograms to the latency histogram. One exception: a plain `-R` run longer than 10 s drops its first 10 s from the final histogram ([calibration](../guide/concepts/scheduling.md#calibration)) but not from the lines.
+The lines add up exactly to the run: their counts to the totals, and their histograms to the latency histogram.
 
 To get the percentiles of a longer period (a minute, a stage), add the lines' `hist.counts` (same index → add counts) and read percentiles from the sum, never average the lines' percentiles. `wperfk merge --intervals` does the adding for lines of the same index.
 

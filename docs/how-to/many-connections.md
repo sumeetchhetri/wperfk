@@ -38,8 +38,7 @@ Closed connections linger in `TIME_WAIT` on the side that closed first. With `--
 
 ## 3. Opening the connections
 
-- **Plain `-R`** opens each thread's connections 5 ms apart: 10,000 connections on 8 threads take about 6 seconds. Add `--warmup` to keep that out of the results, or use `--stages`, which opens them at once and spreads the requests instead.
-- **Closed loop** opens all connections at once.
+- **Rate mode and closed loop** open all connections at once; in rate mode the schedule spreads the requests over them, so the rate is reached from the first second.
 - **Connection stages** (`--stages 2m:20000c,…`) open them along a ramp, which is gentler on the server's accept queue.
 
 Connect time is in `connect` (`--json`) and the `Connect:` line with `--latency`. Refused or failed connects count in `errors.connect`.

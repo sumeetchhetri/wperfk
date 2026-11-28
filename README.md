@@ -214,7 +214,7 @@ A metric with no data (for example latency when nothing completed) fails its thr
 
 **Stages.** `--stages 30s:1000,2m:1000,0s:5000,1m:5000,30s:0` runs one stage after another; each ramps linearly from the previous target (0 before the first) to its own over its duration, and a `0s` stage is an instant step. Targets are req/s (open loop, CO-corrected); with a `c` suffix (`1m:200c`) they are connections (closed loop: connections open and close along the ramp, a closing one finishing its request in flight). In rate stages every request has an exact place on the curve: connection j's k-th request is the run's (k·C + j)-th, due where the integral of the rate reaches it, so the stage request counts match the curve and the connections stay evenly spread. The report adds a table, and `--json` a `stages` array, with each stage's requests, achieved % (rate stages) and corrected latency; a response belongs to the stage in which it completed. `achieved` and `rate_limited_by` use the requests the curve scheduled. Per-stage stats are not carried through `--hist-out` / `merge` (the totals are).
 
-**Calibration.** As in wrk2, a plain `-R` run resets its latency histograms 10 s in, so runs longer than that report from second 10 on. `--stages` runs never do. To exclude a start-up period explicitly, use `--warmup`.
+**One schedule, no calibration.** In rate mode every request has one place in one schedule (connection j's k-th request is the run's (k·C + j)-th), so requests are evenly spaced from the first second, and all connections open at once. Results cover the whole run; `--warmup` excludes a start-up period. (wrk2, and wperfk before P26, opened a thread's connections 5 ms apart and dropped the first 10 s of latency in runs longer than that.)
 
 **Target rate.** In `-R` mode the report adds a `Rate:` line: the share of scheduled requests that completed, and the worst schedule lag. Below 95% it adds a warning with the likely cause. If the measured response time means the connections can't carry the rate (one request, or one `-p` batch, in flight per connection), it says so and suggests a `-c` value. Otherwise the server, or this machine's CPU, couldn't keep up. Either way the latency includes the time requests waited behind the schedule.
 
@@ -245,7 +245,7 @@ wperfk merge --json node*.hist > combined.json
 wperfk merge --intervals node*.jsonl > combined.jsonl  # --interval-out lines, per interval
 ```
 
-**Interval output:** `--interval-out run.jsonl` writes one line per interval as each one ends; the last, partial one when the run ends. Intervals start at the run origin (the end of `--warmup`), so lines from several nodes with the same `interval` cover the same period, and `wperfk merge --intervals node*.jsonl > run.jsonl` adds them up per index into lines of the same format. A response belongs to the interval in which it completed. The lines add up exactly to the run's totals and its latency histogram; one exception: a plain `-R` run longer than 10 s drops its first 10 s from the final histogram (calibration), but not from the lines.
+**Interval output:** `--interval-out run.jsonl` writes one line per interval as each one ends; the last, partial one when the run ends. Intervals start at the run origin (the end of `--warmup`), so lines from several nodes with the same `interval` cover the same period, and `wperfk merge --intervals node*.jsonl > run.jsonl` adds them up per index into lines of the same format. A response belongs to the interval in which it completed. The lines add up exactly to the run's totals and its latency histogram.
 
 ```json
 {"interval":3,"start_us":3000000,"end_us":4000000,"nodes":1,"stage":null,
@@ -368,6 +368,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P23 | HTTP/3 via ngtcp2 + nghttp3 (`--http3`), built in with OpenSSL ≥ 3.5: every release binary except FreeBSD's is checked to have it | ✅ done |
 | P24 | Performance pass: writes without `epoll_ctl` churn (4 calls per request in wrk and wrk2, now 2 per connection), a timer heap instead of wrk's list, `--busy-poll` for same-host benchmarks, and the bench gate's req/s tolerance split from CPU's | ✅ done |
 | P25 | Website and documentation: a Docusaurus site built from `docs/` (guides, concepts, how-tos, full reference, downloads, benchmarks, release notes), the wperfk logo, and a Pages workflow | ✅ done |
+| P26 | Plain `-R` uses the global schedule (evenly spaced from the first request, all connections open at once): no wrk2 5 ms connection stagger, no 10 s calibration; a `-c` that is not a multiple of `-t` opens every connection | ✅ done |
 
 wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
 

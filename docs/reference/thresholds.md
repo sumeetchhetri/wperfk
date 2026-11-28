@@ -24,7 +24,7 @@ Repeatable, or comma-separated in one argument. `OP` is `<`, `<=`, `>` or `>=`. 
 | `achieved` | Rate mode: completed requests as a % of those scheduled | % (the `%` is optional) |
 | `lag` | Rate mode: worst schedule lag | `us`, `ms` (default) or `s` |
 
-- **Latency** is the reported latency: CO-corrected in rate mode, and after `--warmup` (and, in a plain `-R` run longer than 10 s, after calibration).
+- **Latency** is the reported latency: CO-corrected in rate mode, over the measured run (after `--warmup`).
 - **errors** counts every error type: connect, read, write, timeout, status (≥ 400), mismatch and reset. As a percentage, it is errors ÷ (responses + connect, read, write and timeout errors), so failed requests that never got a response count too.
 - **achieved** and **lag** need `-R` or rate `--stages`; wperfk rejects them in a closed loop.
 

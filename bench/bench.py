@@ -30,7 +30,9 @@ above wrk's / --tolerance, or its rate-mode CPU per request above --rate-cpu-bud
 req/s gets the looser tolerance because it is the noisier number on shared runners (±20% run
 to run, against ±5% for CPU per request).
 That budget is separate because wperfk schedules sends to ~0.1 ms where wrk2 rounds to
-whole milliseconds and sends in bursts: more wakeups, by design (P16).
+whole milliseconds and sends in bursts: more wakeups, by design (P16). Since P26 the sends are
+also spaced evenly across all connections (wrk2's 5 ms connection stagger clustered them), which
+costs more wakeups again: about 1.4-1.5x wrk2's CPU per request at 20k req/s on one thread.
 """
 import argparse, json, os, re, resource, shutil, socket, statistics, subprocess, sys, tempfile, time
 
@@ -232,7 +234,7 @@ def main():
     ap.add_argument('--gate', action='store_true', help='wperfk vs wrk (throughput) and wrk2 (rate)')
     ap.add_argument('--tolerance', type=float, default=0.90, help='CPU per request vs wrk')
     ap.add_argument('--rps-tolerance', type=float, default=0.80, help='req/s vs wrk')
-    ap.add_argument('--rate-cpu-budget', type=float, default=1.35,
+    ap.add_argument('--rate-cpu-budget', type=float, default=1.6,
                     help='max rate-mode CPU per request relative to wrk2')
     ap.add_argument('--out', default=None, help='write OUT.md and OUT.json')
     a = ap.parse_args()

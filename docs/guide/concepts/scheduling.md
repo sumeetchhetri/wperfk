@@ -10,9 +10,14 @@ In rate mode, latency is only as good as the schedule it is measured against. Th
 
 ## The schedule
 
-With `-R R` and `-c C` connections, each connection sends `R / C` requests per second, evenly spaced: connection *j*'s *k*-th request is due at `k × C / R` seconds after the connection's start. The connections of a thread start a few milliseconds apart (5 ms, as in wrk2), so their requests interleave instead of arriving in bursts.
+Every request of the run has one place in one schedule. With `-c C` connections, connection *j*'s *k*-th request is the run's (*k·C + j*)-th:
 
-With rate `--stages`, the rate changes along a curve of linear ramps and steps, and every request has an exact place on it: connection *j*'s *k*-th request is the run's (*k·C + j*)-th, due at the moment the integral of the rate reaches it. So each stage gets exactly the number of requests its curve calls for, and the connections stay evenly spread at every rate. All connections start together; there is no stagger.
+- With `-R R`, the *n*-th request is due at `n / R` seconds after the run starts. Each connection sends `R / C` requests per second, and the connections take turns, so the server sees requests evenly spaced, `1 / R` apart, from the first one.
+- With rate `--stages`, the rate changes along a curve of linear ramps and steps, and the *n*-th request is due at the moment the integral of the rate reaches *n*. So each stage gets exactly the number of requests its curve calls for, and the connections stay evenly spread at every rate.
+
+All connections open at once when the run starts. `-c` is split over the threads as evenly as it divides: with `-t3 -c10`, the threads get 4, 3 and 3.
+
+wrk2 gives each connection its own schedule, starting when the connection opens, and opens a thread's connections 5 ms apart so that their requests don't all coincide. That takes 5 ms per connection to reach the rate (5 seconds for 1000 connections on one thread), and the spacing between requests depends on those 5 ms rather than on the rate. wperfk used the same scheme until P26.
 
 `-R` accepts a plain number of requests per second, an SI suffix (`5k`), or a count per period: `50/1s`, `3000/1m`, `5/100ms`. The rate must come to at least 1 req/s in total.
 
@@ -26,7 +31,7 @@ wperfk schedules sends to about **0.1 ms**:
 
 Sends due within 0.1 ms of each other share one wakeup. wrk2 rounds its timers to whole milliseconds and adds half a millisecond, so every request it sends is up to a millisecond late, and it reports that lateness as latency: its floor on any server is about 1 ms. At 10,000 req/s against a fast local server, wrk2's corrected p50 is 1.04 ms and wperfk's 65 µs (see the [benchmarks](https://sumeetchhetri.github.io/wperfk/benchmarks)).
 
-The price is CPU: one wakeup per send instead of one per millisecond. At 10k–20k req/s per thread wperfk uses 1.1–1.3× the CPU of wrk2 with 64 connections; at 1000 connections it uses less than half, because its timers live in a heap where wrk2's are a list searched on every pass.
+The price is CPU: evenly spaced sends mean about one wakeup per send, where wrk2 wakes once a millisecond and sends a burst. At 10k–20k req/s on one thread with 64 connections wperfk uses 1.3–1.5× the CPU per request of wrk2, and at 1000 req/s about 2× (still about 6% of one core). At 1000 connections it uses less than wrk2 and delivers the full rate (10k req/s, where wrk2 reaches 3.8k in a 4-second run), because its timers live in a heap where wrk2's are a list searched on every pass.
 
 ## How late the client was
 
@@ -45,11 +50,11 @@ Below 95% achieved, the report adds a warning and `rate_limited_by` names the ca
 
 `achieved>=95%` and `lag<10ms` work as [thresholds](../../reference/thresholds.md), so a CI job can refuse a result the client could not deliver.
 
-## Calibration
+## No calibration
 
-A plain `-R` run inherits wrk2's calibration: about 10 seconds in, each thread restarts its latency histograms (and prints `Thread calibration: …`), so the reported latency covers the run after the first 10 seconds. Request counts and [interval lines](../../reference/interval-format.md) cover the whole run. The idea is to exclude start-up effects such as connection setup and server warm-up.
+Results cover the whole measured run: latency, counts, [interval lines](../../reference/interval-format.md), per-target and per-stage statistics all describe the same requests, so they add up. To leave a start-up period out (connection setup, a cold cache, a JIT), use `--warmup 30s`: it sends at the full rate and excludes that time from every result.
 
-`--stages` runs never calibrate: their first stages would be lost. For long constant-rate tests, a single constant stage (`--stages 0s:2000,10m:2000`) gives the same schedule without calibration; to exclude a start-up period explicitly, `--warmup 30s` before a plain `-R` run sends traffic first and leaves it out of every result.
+wrk2 instead restarts each thread's latency histograms about 10 seconds into a run ("calibration"), so its latency covers the run after the first 10 seconds while its counts cover all of it. wperfk did the same for plain `-R` until P26. To compare with wrk2 results, add `--warmup 10s`.
 
 ## Closed loop
 

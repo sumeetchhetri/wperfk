@@ -30,9 +30,7 @@ description: Common errors and surprising results, with their causes and fixes.
 
 **The rate isn't reached and `rate_limited_by` is `unknown`.** The server, or the client's CPU, could not keep up. Check the client machine's CPU while the test runs. If it is saturated, add threads (up to its cores) or [more machines](../how-to/distributed-runs.md). If not, the server is the limit, and the latency shows what users would see.
 
-**A plain `-R` run reports fewer requests in its latency than it sent.** That is wrk2's 10-second calibration: latency histograms restart about 10 s in. Use `--stages` for long constant-rate runs, or `--warmup` ([details](concepts/scheduling.md#calibration)).
-
-**A short `-R` run with many connections reaches only part of the rate.** With plain `-R`, each thread opens its connections 5 ms apart, so 1000 connections on one thread take 5 s to open. Use more threads, a longer run, `--warmup`, or `--stages`.
+**A long run's percentiles differ from wrk2's beyond the timer floor.** wrk2 drops the first 10 seconds of latency ("calibration"); wperfk keeps the whole run. Add `--warmup 10s` to compare like with like ([details](concepts/scheduling.md#no-calibration)).
 
 **Closed-loop latency looks great, rate-mode latency doesn't.** That is [coordinated omission](concepts/coordinated-omission.md): the closed loop waited out the server's stalls without measuring them. The rate-mode number is the one users see.
 

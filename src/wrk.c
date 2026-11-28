@@ -57,6 +57,7 @@ static struct config {
     uint64_t interval_us;   // --interval-out: interval length (0: off)
     uint64_t busy_poll_us;  // --busy-poll: spin this long before the loop sleeps
     uint64_t stages_origin;
+    uint64_t rate_origin;   // -R: when the run's first request is due (warmup included)
     int      source_count;
     struct sockaddr_storage source[MAX_SOURCE_IPS];
     socklen_t source_len[MAX_SOURCE_IPS];
@@ -326,8 +327,9 @@ int main(int argc, char **argv) {
         exit(1);
     }
     
-    uint64_t connections = cfg.connections / cfg.threads;
-    double throughput    = (double)cfg.rate / cfg.threads;
+    // -c is split over the threads; the first -c % -t threads take one more, so all
+    // -c connections open (the run indexes i*T + thread cover 0..C-1 exactly).
+    uint64_t connections = cfg.connections / cfg.threads, spare = cfg.connections % cfg.threads;
     if (cfg.requests && !cfg.duration_set) {
         cfg.duration = 100 * 365 * 24 * 3600ULL; // -n without -d: run until N responses
     }
@@ -354,13 +356,14 @@ int main(int argc, char **argv) {
     warmup_end           = time_us() + (cfg.warmup * 1000000);
     uint64_t stop_at     = warmup_end + (cfg.duration * 1000000);
     cfg.stages_origin    = warmup_end;   // --stages cannot have a warmup
+    cfg.rate_origin      = warmup_end - cfg.warmup * 1000000;
 
     for (uint64_t i = 0; i < cfg.threads; i++) {
         thread *t = &threads[i];
         t->loop        = aeCreateEventLoop(10 + cfg.connections * 3);
         t->loop->spin_us = (long long) cfg.busy_poll_us;
-        t->connections = connections;
-        t->throughput = throughput;
+        t->connections = connections + (i < spare);
+        t->throughput  = (double) cfg.rate * t->connections / cfg.connections;
         t->stop_at     = stop_at;
         t->index       = i;
 
@@ -648,6 +651,17 @@ static uint64_t stage_due(connection *c, uint64_t k) {
     return t == STAGES_NEVER ? t : cfg.stages_origin + t;
 }
 
+// -R: when this connection's k-th request is due. As with --stages, connection j's
+// k-th request is the run's (k*C + j)-th, on one schedule from one origin, so the
+// sends are evenly spaced from the first one at any rate and connection count.
+// (wrk2 instead gave each connection its own beat, started 5 ms after the previous
+// connection's; that took C*5 ms per thread to reach the rate, and the spacing
+// depended on 5 ms, not on the rate.)
+static uint64_t due_at(connection *c, uint64_t k) {
+    if (cfg.stages.count) return stage_due(c, k);
+    return cfg.rate_origin + (uint64_t) (((double) k * cfg.connections + c->run_index) * 1e6 / cfg.rate);
+}
+
 // Stop exactly at the end of the run. The response and timeout checks alone could
 // let it run on for up to TIMEOUT_INTERVAL_MS when no responses were due (a low
 // -R rate, or the end of a --stages plan).
@@ -762,7 +776,8 @@ void *thread_main(void *arg) {
         c->request    = request;
         c->length     = length;
         c->throughput = throughput;
-        c->catch_up_throughput = throughput * 2;
+        // Catching up after a stall: up to twice this connection's share of -R.
+        c->catch_up_throughput = cfg.rate ? 2.0 * cfg.rate / cfg.connections / 1e6 : throughput * 2;
         c->complete   = 0;
         c->caught_up  = true;
         c->active     = !cfg.stages.conns;
@@ -772,34 +787,25 @@ void *thread_main(void *arg) {
             for (uint64_t k = 0; k < cfg.streams; k++) c->streams[k].id = -1;
             c->mux_timer_id = -1;
         }
-        // Rate mode: stagger connects 5 msec apart within thread (wrk2); with --stages
-        // the schedule itself spreads the connections, so connect now.
-        // Closed loop: connect now, like wrk. Zero-delay timers here left the server
-        // ~25% idle from 1000 connections (P15 bench: 31k vs wrk's 41k req/s).
+        // Connect now, in every mode: in rate mode the schedule spreads the sends
+        // (due_at), so wrk2's 5 ms connect stagger is not needed. Zero-delay timers
+        // here left the server ~25% idle from 1000 connections (P15 bench).
         // Connection --stages: stage_tick opens them.
         if (cfg.stages.conns) {
             continue;
-        } else if (cfg.rate && !cfg.stages.count) {
-            aeCreateTimeEvent(loop, i * 5, delayed_initial_connect, c, NULL);
         } else {
             c->thread_start = time_us();
             connect_socket(thread, c);
         }
     }
 
-    uint64_t stagger = cfg.rate && !cfg.stages.count ? thread->connections * 5 : 0;
-    uint64_t timeout_delay = TIMEOUT_INTERVAL_MS + stagger;
-
     if (cfg.stages.conns) aeCreateTimeEvent(loop, 0, stage_tick, thread, NULL);
-    // wrk2's calibration resets the histograms after 10 s: never with --stages,
-    // whose first stages would be lost.
-    if (cfg.rate && !cfg.stages.count) {
-        aeCreateTimeEvent(loop, CALIBRATE_DELAY_MS + stagger, calibrate, thread, NULL);
-    } else {
-        thread->interval = RECORD_INTERVAL_MS;
-        aeCreateTimeEvent(loop, thread->interval, sample_rate, thread, NULL);
-    }
-    aeCreateTimeEvent(loop, timeout_delay, check_timeouts, thread, NULL);
+    // No wrk2 calibration (a histogram reset 10 s in): results cover the whole
+    // measured run, as the counts and --interval-out lines do. --warmup excludes
+    // a start-up period explicitly.
+    thread->interval = RECORD_INTERVAL_MS;
+    aeCreateTimeEvent(loop, thread->interval, sample_rate, thread, NULL);
+    aeCreateTimeEvent(loop, TIMEOUT_INTERVAL_MS, check_timeouts, thread, NULL);
     aeCreateTimeEvent(loop, LIMITS_INTERVAL_MS, check_limits, thread, NULL);
     if (cfg.warmup) {
         uint64_t now = time_us();
@@ -904,41 +910,6 @@ static int reconnect_socket(thread *thread, connection *c) {
 static int delayed_reconnect(aeEventLoop *loop, long long id, void *data) {
     connection *c = data;
     if (c->active) connect_socket(c->thread, c);
-    return AE_NOMORE;
-}
-
-static int delayed_initial_connect(aeEventLoop *loop, long long id, void *data) {
-    connection* c = data;
-    c->thread_start = time_us();
-    connect_socket(c->thread, c);
-    return AE_NOMORE;
-}
-
-static int calibrate(aeEventLoop *loop, long long id, void *data) {
-    thread *thread = data;
-
-    long double mean = hdr_mean(thread->latency_histogram);
-    long double latency = hdr_value_at_percentile(
-            thread->latency_histogram, 90.0) / 1000.0L;
-    long double interval = MAX(latency * 2, 10);
-
-    if (mean == 0) return CALIBRATE_DELAY_MS;
-
-    thread->mean     = (uint64_t) mean;
-    hdr_reset(thread->latency_histogram);
-    hdr_reset(thread->u_latency_histogram);
-    for (uint64_t k = 0; k < target_hists; k++) hdr_reset(thread->tstats[k].latency);
-
-    thread->start    = time_us();
-    thread->interval = interval;
-    thread->requests = 0;
-
-    printf("  Thread calibration: mean lat.: %.3fms, rate sampling interval: %dms\n",
-            (thread->mean)/1000.0,
-            thread->interval);
-
-    aeCreateTimeEvent(loop, thread->interval, sample_rate, thread, NULL);
-
     return AE_NOMORE;
 }
 
@@ -1073,8 +1044,7 @@ static uint64_t usec_to_next_send(connection *c) {
 
     // The next request's place in the schedule (HTTP/2: after those in flight).
     uint64_t k = c->complete + c->inflight;
-    uint64_t next_start_time = cfg.stages.count ? stage_due(c, k)
-                                                : c->thread_start + (k / c->throughput);
+    uint64_t next_start_time = due_at(c, k);
 
     // How far this send is behind its place in the original schedule.
     thread *t = c->thread;
@@ -1309,8 +1279,7 @@ static int response_complete(llhttp_t *parser) {
         printf("  latest_connect = %lld\n", (long long) c->latest_connect);
         printf("  latest_write = %lld\n", (long long) c->latest_write);
 
-        expected_latency_start = c->thread_start +
-                ((c->complete ) / c->throughput);
+        expected_latency_start = due_at(c, c->complete);
         printf("  next expected_latency_start = %lld\n", (long long) expected_latency_start);
     }
 
@@ -1454,8 +1423,7 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
                 // on time, any lateness is this client's own (timer granularity,
                 // CPU): it starts at the actual send, and shows in the schedule
                 // lag and achieved rate instead.
-                uint64_t expected = cfg.stages.count ? stage_due(c, c->complete_at_last_batch_start)
-                                                     : c->thread_start + c->complete_at_last_batch_start / c->throughput;
+                uint64_t expected = due_at(c, c->complete_at_last_batch_start);
                 c->corrected_start = c->idle_since <= expected ? c->start : expected;
             }
         }
@@ -1536,7 +1504,7 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
 // HTTP/2 (P22): one nghttp2 session per connection, up to -p streams in flight
 // (fewer if the server's SETTINGS_MAX_CONCURRENT_STREAMS is lower). Each stream
 // is one request with its own latency, scheduled like a connection of its own:
-// in -R mode request k of a connection is due at thread_start + k/throughput.
+// in -R mode request k of a connection is due at due_at(c, k).
 
 #define MUX_OUT_BATCH 16384   // gather frames up to this much per socket write
 
@@ -1655,7 +1623,7 @@ static void mux_pump(connection *c) {
         s->rejected = false;
         if (cfg.rate) {   // the P16 rule, per stream: see socket_writeable
             uint64_t k = c->complete + c->inflight;
-            uint64_t expected = cfg.stages.count ? stage_due(c, k) : c->thread_start + k / c->throughput;
+            uint64_t expected = due_at(c, k);
             s->corrected_start = c->idle_since <= expected ? now : expected;
         }
         int64_t id = cfg.http3 ? h3_submit(c, s) : h2_submit(c, s);
@@ -2523,7 +2491,7 @@ static struct addrinfo *resolve_origin(const char *host, const char *service) {
 // Origins: connections, addresses (with --resolve), TLS.
 static void origins_init(thread *t, char *connect_host) {
     origin_count = group_origins(targets, target_count, &origins);
-    uint64_t total = cfg.threads * (cfg.connections / cfg.threads);
+    uint64_t total = cfg.connections;
     uint64_t *weight = zcalloc(origin_count * sizeof(uint64_t)), *conns = zcalloc(origin_count * sizeof(uint64_t));
     for (uint32_t o = 0; o < origin_count; o++) weight[o] = origins[o].count;
     if (cfg.unix_socket && origin_count > 1) {

@@ -86,7 +86,7 @@ description: Every field of wperfk --json, with types, units and when each is nu
 | `min`, `max`, `mean`, `stdev` | µs |
 | `p50`, `p75`, `p90`, `p99`, `p99_9`, `p99_99`, `p99_999` | Percentiles in µs (`p99_9` is p99.9) |
 
-- `latency` is the reported latency: corrected for coordinated omission in rate mode; in a plain `-R` run longer than 10 s, from the calibration point on.
+- `latency` is the reported latency: corrected for coordinated omission in rate mode, over the whole measured run (after `--warmup`).
 - `latency_uncorrected` is measured from each request's actual send. In closed loop it equals `latency`.
 - `connect` is the TCP connect time and `tls` the TLS handshake after it, one sample per connection opened. With HTTP/3 both hold the QUIC handshake. All zeros when nothing was measured.
 

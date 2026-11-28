@@ -24,7 +24,7 @@ On this VM, a tool's closed-loop req/s varies about ±20% from run to run, while
 
 ## Results
 
-**2-vCPU VM, indicative.** Server (Go, 1 core) on CPU 0, client on CPU 1. November 2026, wperfk after P24.
+**2-vCPU VM, indicative.** Server (Go, 1 core) on CPU 0, client on CPU 1. November 2026: closed-loop rows with wperfk after P24, rate rows after P26.
 
 | Scenario | Tool | Req/s | Client CPU µs/req | Peak RSS | p50 | p99 |
 |---|---|---|---|---|---|---|
@@ -36,20 +36,20 @@ On this VM, a tool's closed-loop req/s varies about ±20% from run to run, while
 | | wperfk-busy | 47,882 | 17.48 | 18 MB | 41.0 ms | 68.0 ms |
 | | wrk | 38,111 | 11.59 | 18 MB | 47.2 ms | 84.8 ms |
 | | oha | 44,582 | 17.61 | 163 MB | 41.7 ms | 82.4 ms |
-| 10k req/s, 64 conns | wperfk | 9,688 | 31.17 | 18 MB | 65 µs | 490 µs |
-| | wrk2 | 9,685 | 24.09 | 18 MB | 1.04 ms | 3.03 ms |
-| | oha | 9,995 | 28.80 | 23 MB | 256 µs | 847 µs |
-| 1k req/s, 10 conns | wperfk | 996 | 23.28 | 18 MB | 191 µs | 426 µs |
-| | wrk2 | 996 | 32.29 | 18 MB | 960 µs | 2.01 ms |
-| | oha | 1,000 | 99.22 | 18 MB | 178 µs | 368 µs |
+| 10k req/s, 64 conns | wperfk | 10,000 | 27.16 | 18 MB | 47 µs | 261 µs |
+| | wrk2 | 9,687 | 20.41 | 18 MB | 980 µs | 2.24 ms |
+| | oha | 9,994 | 23.04 | 23 MB | 166 µs | 859 µs |
+| 1k req/s, 10 conns | wperfk | 1,000 | 59.15 | 18 MB | 94 µs | 295 µs |
+| | wrk2 | 996 | 29.29 | 18 MB | 930 µs | 1.92 ms |
+| | oha | 1,000 | 79.03 | 18 MB | 113 µs | 329 µs |
 
 What they show:
 
 - **Closed loop:** wperfk uses the least client CPU per request and the same memory as wrk. On one host, a client that sleeps between responses makes the server pay for waking it, so a busier client gets more req/s from the same server; `--busy-poll` removes that cost and gives the highest req/s of all.
-- **Rate mode:** wperfk's corrected latency is the lowest at 10k req/s and close to oha's at 1k. wrk2's ~1 ms floor is its own timer rounding. wperfk sends each request at its own time where wrk2 sends a burst once a millisecond, which costs some CPU at 64 connections; at 1000 connections wperfk is 2.6× cheaper than wrk2.
+- **Rate mode:** wperfk delivers exactly the rate with the lowest corrected latency of the three. wrk2's ~1 ms floor is its own timer rounding. wperfk sends every request at its own time, evenly spaced, where wrk2 sends a burst once a millisecond: that costs client CPU (1.3× wrk2's at 10k req/s, 2× at 1k, about 6% of one core). At 1000 connections on one thread wperfk delivers 10k req/s, where wrk2 reaches 3.8k.
 - vegeta, bombardier and k6 could not be built in this VM. The `bench` workflow (run it from the Actions tab) runs all of them on a GitHub runner.
 
-The analysis behind these numbers, and what P24 changed, is in the [comparison](/docs/COMPARISON#measurements-benchbenchpy-updated-with-p24).
+The analysis behind these numbers, and what P24 changed, is in the [comparison](/docs/COMPARISON#measurements).
 
 ## Run it yourself
 

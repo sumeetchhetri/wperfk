@@ -18,15 +18,15 @@ wperfk -t4 -c200 -d2m -R 5000 --latency https://api.example.com/orders
 4. **Check the `Rate:` line first.** `achieved` should be close to 100%. If it is below 95%, the result describes a lower rate than you asked for, and the warning says why ([Scheduling](../guide/concepts/scheduling.md#how-late-the-client-was)).
 5. **Read the percentiles you have SLOs for**, usually p99 and p99.9.
 
-## Long runs: avoid calibration
+## Leave out the start-up
 
-A plain `-R` run restarts its latency histograms 10 seconds in (wrk2's calibration). For a run that should measure from the first second, use one constant stage instead; it has the same schedule and no calibration:
+Results cover the whole run, from the first request. To leave a start-up period out (connection setup, a cold cache, a JIT warming up), add `--warmup`: traffic flows at the full rate during it, and nothing from it is in the results:
 
 ```bash
-wperfk -t4 -c200 --stages 0s:5000,10m:5000 --latency URL
+wperfk -t4 -c200 -d10m -R 5000 --warmup 30s --latency URL
 ```
 
-To leave a start-up period out deliberately, use `--warmup 30s`.
+wrk2 dropped the first 10 seconds of latency on its own ("calibration"); wperfk does not, so if you compare with wrk2 results, add `--warmup 10s`.
 
 ## Compare corrected and uncorrected latency
 

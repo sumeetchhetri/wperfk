@@ -58,7 +58,7 @@ wperfk is a class A tool and the load engine of [GATF](https://github.com/sumeet
 4. **Portability and supply chain.** Static binaries for 4 OSes including Windows ARM64, checksums, build-provenance attestations, and every asset verified on its own platform. No other class A tool does all of these.
 5. **The wrk Lua ecosystem runs unchanged.** Ten years of wrk scripts work as they are.
 6. **Licence.** Apache 2.0 can be embedded in commercial pipelines and products. k6 is AGPL 3.0.
-7. **Per-core efficiency (measured, P15 and P24).** The lowest client CPU per request of the tools measured in closed loop (8 µs against wrk's 9–10 and oha's 14), 18 MB at 2000 connections against oha's 160 MB, and at 1000 connections in `-R` mode 2.6× cheaper than wrk2. On one host, `--busy-poll` also gets the most requests per second out of the server (see Measurements).
+7. **Per-core efficiency (measured, P15 and P24).** The lowest client CPU per request of the tools measured in closed loop (8 µs against wrk's 9–10 and oha's 14), 18 MB at 2000 connections against oha's 160 MB, and at 1000 connections in `-R` mode cheaper than wrk2 while delivering 2.6× its rate. On one host, `--busy-poll` also gets the most requests per second out of the server (see Measurements).
 
 ## 4. Gap analysis: what we can do better
 
@@ -123,14 +123,15 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P23 | HTTP/3 via ngtcp2 + nghttp3 | G1 | ✅ |
 | P24 | Performance pass: no `epoll_ctl` per request, timer heap, `--busy-poll`, gate req/s tolerance | G9 | ✅ |
 | P25 | Website and documentation ([sumeetchhetri.github.io/wperfk](https://sumeetchhetri.github.io/wperfk/)) | | ✅ |
+| P26 | Plain `-R` on the global schedule: no 5 ms connection stagger, no 10 s calibration; `-c` remainder spread over threads | | ✅ |
 | later | riscv64 | G17 | |
 | GATF | Shared data, HTML reports, distributed workers, gRPC, WebSocket, config, proxy (see [GATF.md](GATF.md)) | G8, G12–G16, G18 | → GATF |
 
 The benchmark gate (P15) now runs on every push, so any regression from the changes below is caught. HTTP/2 and HTTP/3 change the engine the most, so they come last among the features; HTTP/3 gets its own phase because UDP on Windows is the riskiest part of the plan.
 
-### Measurements (`bench/bench.py`, updated with P24)
+### Measurements
 
-A 2-vCPU VM: server (Go, 1 core) on CPU 0, client on CPU 1, 5 s runs, median of 3. `wperfk-busy` is wperfk with `--busy-poll 20us`. Latency in the rate scenarios is CO-corrected for all three tools (oha with `--latency-correction`, which is off by default). Indicative only: on this shared VM a tool's closed-loop req/s varies ±20% from run to run, while CPU per request stays within ±5%.
+`bench/bench.py`; closed-loop rows measured after P24, rate rows after P26. A 2-vCPU VM: server (Go, 1 core) on CPU 0, client on CPU 1, 5 s runs, median of 3. `wperfk-busy` is wperfk with `--busy-poll 20us`. Latency in the rate scenarios is CO-corrected for all three tools (oha with `--latency-correction`, which is off by default). Indicative only: on this shared VM a tool's closed-loop req/s varies ±20% from run to run, while CPU per request stays within ±5%.
 
 | Scenario | Tool | Req/s | Client CPU µs/req | Peak RSS | p50 | p99 |
 |---|---|---|---|---|---|---|
@@ -142,17 +143,17 @@ A 2-vCPU VM: server (Go, 1 core) on CPU 0, client on CPU 1, 5 s runs, median of 
 | | wperfk-busy | 47,882 | 17.48 | 18 MB | 41.0 ms | 68.0 ms |
 | | wrk | 38,111 | 11.59 | 18 MB | 47.2 ms | 84.8 ms |
 | | oha | 44,582 | 17.61 | 163 MB | 41.7 ms | 82.4 ms |
-| 10k req/s, 64 conns | wperfk | 9,688 | 31.17 | 18 MB | **65 µs** | **490 µs** |
-| | wrk2 | 9,685 | 24.09 | 18 MB | 1.04 ms | 3.03 ms |
-| | oha | 9,995 | 28.80 | 23 MB | 256 µs | 847 µs |
-| 1k req/s, 10 conns | wperfk | 996 | 23.28 | 18 MB | 191 µs | 426 µs |
-| | wrk2 | 996 | 32.29 | 18 MB | 960 µs | 2.01 ms |
-| | oha | 1,000 | 99.22 | 18 MB | 178 µs | 368 µs |
+| 10k req/s, 64 conns | wperfk | 10,000 | 27.16 | 18 MB | **47 µs** | **261 µs** |
+| | wrk2 | 9,687 | 20.41 | 18 MB | 980 µs | 2.24 ms |
+| | oha | 9,994 | 23.04 | 23 MB | 166 µs | 859 µs |
+| 1k req/s, 10 conns | wperfk | 1,000 | 59.15 | 18 MB | **94 µs** | **295 µs** |
+| | wrk2 | 996 | 29.29 | 18 MB | 930 µs | 1.92 ms |
+| | oha | 1,000 | 79.03 | 18 MB | 113 µs | 329 µs |
 
 What they show:
 - **Why oha got more req/s from the same server (P24).** On one host, a server writing a response to a client thread that is asleep in its event loop also pays for waking that thread on the other CPU, an IPI and on a VM a hypervisor exit. Server CPU per request tracked how often the client slept: 0.74 sleeps per request for wperfk (server 18.7 µs/req), 0.59 for wrk (16.8 µs), 0.27–0.36 for oha (15–16.5 µs). oha sleeps least because it does the most work per request. The cheaper the client, the more it sleeps, and the more of its wakeups the server pays for. `--busy-poll 20us` removes that cost: the server's CPU per request drops to ~10.7 µs. In interleaved runs that gave 80–96k req/s against wrk's 48–58k and oha's 55–70k, and it halves p99. Over a real network the server never pays for the client's wakeups, so this is a same-host effect; the flag is off by default, and `bench` reports both.
 - **Client cost (P24).** wrk and wrk2 turned write interest on and off around every request: 4 `epoll_ctl` calls per request in `-R` mode, 2 in closed loop. wperfk now writes directly, and asks to be told about writability only when the socket pushes back: 128 `epoll_ctl` calls in a whole run with 64 connections. Closed-loop CPU per request fell 15%, and `-R` 6%. A binary heap replaced wrk's timer list, which was searched in full on every loop pass and rescanned from its head after every timer that fired: `-R` CPU at 1000 connections fell from 33 to 24 µs/req (wrk2: 61).
-- **Rate mode:** wperfk still costs more CPU than wrk2 at 64 connections (1.07× at 20k req/s, 1.3× at 10k), because it sends each request at its own time where wrk2 wakes once a millisecond and sends a burst. That is the price of the latency column. Evenly spaced sends also cost the server more than wrk2's bursts (30 against 22 µs/req at 10k): that is the load real clients produce.
+- **Rate mode (P26):** one schedule for the run, evenly spaced, all connections open at once: wperfk delivers exactly the rate (wrk2 9,687 of 10,000) with the lowest latency of the three. It costs more client CPU than wrk2, which wakes once a millisecond and sends a burst: 1.3× at 10k req/s, 2× at 1k (59 µs/req, about 6% of a core). wrk2's 5 ms connection stagger had clustered wperfk's sends too; spacing them evenly costs wakeups. Evenly spaced sends also cost the server more than bursts (27 against 23 µs/req at 20k): that is the load real clients produce. At 1000 connections on one thread, wperfk delivers 10k req/s at 34 µs/req, where wrk2 reaches 3.8k req/s at 51 µs/req in a 4-second run.
 - **HTTP/3** costs ~1.7× HTTP/2 per request on the client (87–95 against 50–52 µs at 2000 req/s). The heap cut its instruction count by 14%. The rest is QUIC itself: encryption and a `sendmsg` per packet, and ~4 wakeups per request (request, response, the server's separate ACK, and the ACK-delay timer).
 - `--targets` served from C costs the same as a static request (+1%); a Lua `request()` costs +19%.
 - vegeta, bombardier and k6 could not be built in this VM. The `bench` workflow (manual) runs all of them, plus wperfk-busy, on a GitHub runner.

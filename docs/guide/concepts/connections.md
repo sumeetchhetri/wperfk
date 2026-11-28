@@ -24,7 +24,7 @@ Connections are kept open and reused, as browsers and API clients do. A connecti
 
 `reconnects`, `connections_opened` and `tls_handshakes` in `--json` count these; with `--latency` (or `--no-keepalive`) the report adds `Connect:` and `TLS:` lines with connect and handshake time percentiles.
 
-In rate mode with plain `-R`, each thread opens its connections 5 ms apart (as wrk2 does). With many connections per thread that takes a while: 1000 connections on one thread take 5 seconds to open, and a short run reaches only part of the rate until they are. Use more threads, a longer run, `--warmup`, or `--stages` (which opens all connections at once and spreads the requests instead).
+All connections open when the run starts, in every mode except connection `--stages` (which opens them along the ramp). `-c` is split over the threads as evenly as it divides (`-t3 -c10`: 4, 3 and 3). wrk2 opens a thread's connections 5 ms apart in rate mode; wperfk does not need to, because its [schedule](scheduling.md#the-schedule) spreads the requests.
 
 ## Errors
 

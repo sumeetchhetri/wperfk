@@ -26,7 +26,6 @@ Running 10s test @ http://127.0.0.1:8080/
   Never compare closed-loop latency with rate-mode latency: they measure different things ([why](concepts/coordinated-omission.md)).
 - With `--targets` on several origins, a line lists them with their connections (`3 origins: http://a:80 (2 conns), …`).
 - With `--warmup`, a line says how long the warm-up was; nothing from it is in the results.
-- In a plain `-R` run longer than 10 s, each thread prints `Thread calibration: mean lat.: 0.071ms, rate sampling interval: 10ms` about 10 s in. That is wrk2's calibration: the thread's latency histograms restart at that point, so the latency reported covers the run after it, while request counts cover the whole run. `--stages` runs never calibrate ([why it matters](concepts/scheduling.md#calibration)).
 
 ## Thread stats
 

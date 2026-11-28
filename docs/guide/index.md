@@ -20,7 +20,7 @@ description: The map of the wperfk documentation - every page, grouped by what y
 |---|---|
 | [Load models](concepts/load-models.md) | Closed loop vs constant rate, and which to use |
 | [Coordinated omission](concepts/coordinated-omission.md) | Why latency must be corrected, and how |
-| [Scheduling and the target rate](concepts/scheduling.md) | The schedule, timer precision, lag and achieved %, calibration |
+| [Scheduling and the target rate](concepts/scheduling.md) | The schedule, timer precision, lag and achieved %, no calibration |
 | [Connections](concepts/connections.md) | Threads, keep-alive, reconnects, errors, client limits |
 | [Protocols](concepts/protocols.md) | HTTP/1.1 pipelining, HTTP/2, HTTP/3 |
 | [Histograms and merging](concepts/histograms.md) | HdrHistogram and exact merges |

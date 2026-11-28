@@ -219,8 +219,9 @@ expect refused          "d['requests']==0 and d['errors']['connect']>0 and d['er
        -t1 -c2 -d1s http://127.0.0.1:$GONE/
 kill $gone 2>/dev/null
 # timeouts count only requests in flight: 4 connections at 1 req/s idle 4 s each, no timeouts;
-# a response slower than --timeout still counts
-expect idle-no-timeout  "d['errors']['timeout']==0 and d['requests']>=6" -t1 -c4 -d5s -R1 --timeout 1s $B
+# a response slower than --timeout still counts. P26: one schedule for all connections, so 1 req/s
+# for 5 s is 5 requests (wrk2's per-connection start sent one per connection at once).
+expect idle-no-timeout  "d['errors']['timeout']==0 and 4<=d['requests']<=6" -t1 -c4 -d5s -R1 --timeout 1s $B
 expect timeout          "d['errors']['timeout']>0" -t1 -c1 -d3s --timeout 1s ${B}hang
 expect source-ip        "d['errors']['total']==0 and d['requests']>0" -t1 -c2 -d1s --source-ip 127.0.0.1 $B
 if [ "$(uname -s)" = Linux ]; then   # 127.0.0.0/8 is all loopback on Linux: the server must see .2
@@ -264,6 +265,18 @@ expect stages-conns     "d['mode']=='closed' and d['connections']==4 and d['erro
 
 # P24: --busy-poll spins before the loop sleeps, but never past a send timer:
 # the rate schedule is still met exactly.
+# P26: plain -R uses one schedule for all connections and opens them at once (wrk2 opened them 5 ms
+# apart: 400 connections took 2 s); an uneven -t/-c split opens every connection; no calibration,
+# so a run past 10 s keeps its first seconds and its interval lines add up to its latency.
+expect rate-no-stagger  "d['connections_opened']==400 and d['rate_achieved_pct']>=95 and d['errors']['total']==0" -t1 -c400 -d2s -R400 $B
+expect rate-uneven-split "d['connections_opened']==10 and d['rate_achieved_pct']>=95" -t3 -c10 -d2s -R200 $B
+"$BIN" --json --interval-out "$tmp/cal.jsonl" -t1 -c4 -d12s -R100 $B > "$tmp/cal.json" 2>"$tmp/cal.err"
+if ! grep -q calibration "$tmp/cal.err" "$tmp/cal.json" && $PY -c "
+import json,sys
+d=json.load(open(sys.argv[1])); iv=[json.loads(l) for l in open(sys.argv[2])]
+n=sum(i['latency']['hist']['count'] for i in iv)
+sys.exit(0 if n==d['requests']>=1150 and max(i['latency']['max'] for i in iv)==d['latency']['max'] else 1)" "$tmp/cal.json" "$tmp/cal.jsonl"
+then echo "ok   rate-no-calibration"; else echo "FAIL rate-no-calibration"; cat "$tmp/cal.json" "$tmp/cal.err"; fail=1; fi
 expect busy-poll-closed "d['errors']['total']==0 and d['requests']>0" -t1 -c2 -d1s --busy-poll 20us $B
 expect busy-poll-rate   "[s['requests'] for s in d['stages']]==[50,100] and d['errors']['total']==0 and d['rate_achieved_pct']>=95" \
        -t1 -c4 --stages 1s:100,1s:100 --busy-poll 500 $B

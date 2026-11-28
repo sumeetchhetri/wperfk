@@ -20,7 +20,7 @@ wperfk -t4 -c100 -d30s -R 2000 --latency URL                  # same as wrk2: co
 - `-t`, `-c`, `-d`, `-s`, `-H`, `-L/--latency`, `-U/--u_latency`, `-B/--batch_latency`, `--timeout`, `-R/--rate`, `-v`; units such as `10k`, `2m`.
 - The text report's layout, so scripts that scrape it keep working.
 - The Lua API: `setup`, `init`, `request`, `response`, `done`, the `wrk` table, `wrk.format`, `wrk.lookup`, `wrk.connect`, `thread:get/set/stop`, `thread.addr`, and the latency and request statistics objects in `done()`. wrk's later additions are there too: `delay()`, `wrk.time_us()`, and `latency(p)` as a percentile. See the [Lua API](../../reference/lua-api.md).
-- Latency in rate mode is corrected for coordinated omission, as in wrk2, including wrk2's 10-second calibration on plain `-R` runs.
+- Latency in rate mode is corrected for coordinated omission, as in wrk2.
 
 ## What is different
 
@@ -30,6 +30,9 @@ wperfk -t4 -c100 -d30s -R 2000 --latency URL                  # same as wrk2: co
 | With `-R` | Not available | Open loop | Open loop |
 | Send timer precision | n/a | 1 ms, +0.5 ms | ~0.1 ms |
 | Client lateness in latency | n/a | Counted as latency (~1 ms floor) | Reported separately as schedule lag |
+| Rate-mode schedule | n/a | One per connection; connections open 5 ms apart | One for the run, evenly spaced; connections open at once |
+| First 10 s of a rate run | n/a | Dropped from latency ("calibration") | Kept; use `--warmup` to exclude a start-up |
+| `-c` not a multiple of `-t` | Remainder not opened | Remainder not opened | Spread over the threads; all open |
 | Header line | | | `Mode:` names the model, and says if latency is corrected |
 | Rate not reached | n/a | Silent | `Rate:` line with achieved %, lag and cause |
 | Idle close by server | Read error | Read error | Reconnect, not an error |

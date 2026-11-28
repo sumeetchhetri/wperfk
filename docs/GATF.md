@@ -102,6 +102,7 @@ GATF pins `v0.1-alpha`, which has P0–P11: `--json`, `--hist-out`/`merge`, `--p
 | P22 ✅ | HTTP/2 (h2, h2c) | APIs behind ALB, Envoy or a CDN; gRPC load (see 4.8) | `--http2` (https, ALPN `h2`; no h2 from the server = exit 1, no fallback) / `--h2c` (http, prior knowledge); `-p N` = max concurrent streams per connection (default 1, capped by the server's SETTINGS). Every request source works. `--json`: `protocol` (`http/1.1`, `h2`, `h2c`), `errors.reset` (streams reset by the server); GOAWAY = `reconnects`. Lua `response()` headers are lowercase and include trailers |
 | P23 ✅ | HTTP/3 | CDN / edge endpoints | `--http3` (https only), same streams (`-p`), request sources and JSON as `--http2`, with `protocol` `h3`; `connect`/`tls` both hold the QUIC handshake. Only in builds with OpenSSL ≥ 3.5 (every release binary except FreeBSD's is checked); `wperfk -v` line 2 lists the protocols, and `--http3` exits 1 where it is missing, so GATF can probe before it schedules an h3 run |
 | P24 ✅ | Performance pass | Cheaper load generation per worker; same-host runs that measure the server, not the client's wakeups | No interface change to results. New `--busy-poll <T>` (e.g. `20us`; off by default): pass it through `extras` for same-host closed-loop tests, with no more threads than free cores (it keeps each thread's core busy) |
+| P26 ✅ | One schedule for plain `-R` | Constant-rate runs that reach their rate at once and whose results add up | No interface change. Plain `-R` is evenly spaced from the first request with all connections open at once (no 5 ms stagger), and keeps the whole run: no 10 s calibration, so `latency`, counts and interval lines agree. Use `--warmup` for a start-up period. A `-c` not divisible by `-t` now opens every connection |
 
 ## 4. GATF work items
 
@@ -115,7 +116,7 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 ### 4.2 Stage plans (Δ168)
 - **With wperfk from P18:** translate the stage plan to one `--stages` argument (GATF's ramp/constant/spike/step map to ramp stages, equal-target stages, and `0s` steps) and read `stages[]`. A spike is `0s:PEAK,30s:PEAK,0s:BASE`.
 - **Older wperfk** (or other engines): one run per stage. Each run restarts its schedule and connections, so report each stage separately, and don't merge their latencies as one continuous run.
-- Plain `-R` runs longer than 10 s drop their first 10 s of latency (wrk2's calibration); `--stages` runs don't. Prefer `--stages` (one constant stage) for long constant-rate tests too.
+- From P26, plain `-R` and `--stages` share one schedule and neither drops any part of the run (wrk2's 10-second calibration is gone; use `--warmup` to exclude a start-up period). Earlier versions dropped the first 10 s of latency from plain `-R` runs longer than 10 s.
 - **Done when:** ramp → constant → spike runs within 10% of the target rate (Δ168's own acceptance), with `rate_achieved_pct` ≥ 95 in each constant stage.
 
 ### 4.3 SLO thresholds (Δ169)
@@ -128,7 +129,7 @@ Each item: what GATF does, how it uses wperfk, and how to check it's done.
 - **Until P19:** scrape `--prometheus` (§2.6) every second and convert it to OTLP, remote-write or Influx. The summary quantiles there are approximate.
 - **After P19:** run each worker with `--interval-out worker-i.jsonl` (or `-` and read stderr) and tail the lines; each line arrives within ~50 ms of its interval's end. Merge the workers' lines per `interval` index: add `requests`, `bytes`, `errors`, `status_codes` and the `hist.counts` pairs (same index → add counts), then read percentiles from the summed buckets; or run `wperfk merge --intervals` on the collected files. Never average the per-line percentiles. Export rates as `requests / (end_us - start_us)`; the timestamps are relative to the run origin, so stamp them with the worker's start time (or the line's arrival).
 - Every line is written, empty ones too, so a missing index means a worker fell behind or died. The last line is partial (`end_us` is the run's end).
-- Sums are exact: the lines' counts add up to the run's `--json` totals and their histograms to its latency histogram. Exception: a plain `-R` run longer than 10 s drops its first 10 s from the final histogram (wrk2 calibration) but not from the lines; use `--stages` for long constant-rate runs.
+- Sums are exact: the lines' counts add up to the run's `--json` totals and their histograms to its latency histogram. (Before P26, a plain `-R` run longer than 10 s dropped its first 10 s from the final histogram but not from the lines.)
 - **Done when:** the exported totals equal the final `--json` totals (Δ170's acceptance). wperfk's smoke test checks this for counts, errors, status codes and both histograms.
 
 ### 4.5 Distributed and elastic workers (G13, Δ172)
