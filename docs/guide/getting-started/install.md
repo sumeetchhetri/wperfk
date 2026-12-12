@@ -22,8 +22,8 @@ Every release on [GitHub Releases](https://github.com/sumeetchhetri/wperfk/relea
 Linux or macOS:
 
 ```bash
-curl -fLO https://github.com/sumeetchhetri/wperfk/releases/download/v1.0.0/wperfk_1.0.0_linux_amd64.tar.gz
-tar -xzf wperfk_1.0.0_linux_amd64.tar.gz
+curl -fLO https://github.com/sumeetchhetri/wperfk/releases/download/v1.0/wperfk_1.0_linux_amd64.tar.gz
+tar -xzf wperfk_1.0_linux_amd64.tar.gz
 sudo install wperfk /usr/local/bin/    # or anywhere on your PATH
 wperfk -v
 ```
@@ -31,7 +31,7 @@ wperfk -v
 Windows (PowerShell):
 
 ```powershell
-Invoke-WebRequest https://github.com/sumeetchhetri/wperfk/releases/download/v1.0.0/wperfk_1.0.0_windows_amd64.zip -OutFile wperfk.zip
+Invoke-WebRequest https://github.com/sumeetchhetri/wperfk/releases/download/v1.0/wperfk_1.0_windows_amd64.zip -OutFile wperfk.zip
 Expand-Archive wperfk.zip -DestinationPath wperfk
 .\wperfk\wperfk.exe -v
 ```
@@ -43,8 +43,8 @@ The [Downloads page](https://sumeetchhetri.github.io/wperfk/downloads) links the
 Each release has `wperfk_<version>_checksums.txt` (one `sha256  filename` line per archive) and a GitHub build-provenance attestation for every archive:
 
 ```bash
-sha256sum -c --ignore-missing wperfk_1.0.0_checksums.txt
-gh attestation verify wperfk_1.0.0_linux_amd64.tar.gz --repo sumeetchhetri/wperfk
+sha256sum -c --ignore-missing wperfk_1.0_checksums.txt
+gh attestation verify wperfk_1.0_linux_amd64.tar.gz --repo sumeetchhetri/wperfk
 ```
 
 ## Package managers
@@ -80,7 +80,7 @@ make            # Linux: needs libssl-dev; macOS: brew install openssl@3
 
 ```text
 $ wperfk -v
-wperfk 1.0.0 [epoll]
+wperfk 1.0 [epoll]
 Protocols: HTTP/1.1, HTTP/2 (built without HTTP/3)
 ```
 

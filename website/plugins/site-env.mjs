@@ -21,6 +21,6 @@ export function siteEnv(env) {
     siteUrl: normaliseOrigin(env.WPERFK_SITE_URL || 'https://sumeetchhetri.github.io'),
     baseUrl: normaliseBase(env.WPERFK_SITE_BASE ?? '/wperfk/'), // set but empty = the root
     repoUrl: (env.WPERFK_REPO_URL || 'https://github.com/sumeetchhetri/wperfk').trim().replace(/\/+$/, ''),
-    release: releaseVersion(env.WPERFK_RELEASE_VERSION) || '1.0.0',
+    release: releaseVersion(env.WPERFK_RELEASE_VERSION) || '1.0',
   };
 }

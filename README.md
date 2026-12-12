@@ -268,7 +268,7 @@ wperfk merge --intervals node*.jsonl > combined.jsonl  # --interval-out lines, p
 **`--json` output** (one object, latencies in µs):
 
 ```json
-{"tool":"wperfk","version":"1.0.0","url":"http://…","mode":"rate","rate":100,
+{"tool":"wperfk","version":"1.0","url":"http://…","mode":"rate","rate":100,
  "threads":2,"connections":4,"duration_s":2,"runtime_us":2001234,
  "pipeline":1,"warmup_s":0,"requests_limit":0,"bailout":0,"stopped_by":"duration","protocol":"http/1.1",
  "requests":202,"bytes":34436,"requests_per_sec":100.94,"bytes_per_sec":17207.8,
@@ -370,7 +370,8 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P25 | Website and documentation: a Docusaurus site built from `docs/` (guides, concepts, how-tos, full reference, downloads, benchmarks, release notes), the wperfk logo, and a Pages workflow | ✅ done |
 | P26 | Plain `-R` uses the global schedule (evenly spaced from the first request, all connections open at once): no wrk2 5 ms connection stagger, no 10 s calibration; a `-c` that is not a multiple of `-t` opens every connection | ✅ done |
 | P27 | FreeBSD CI green: the first `Req/Sec` sample after `--warmup` could divide by zero and abort clang builds; histograms refuse out-of-range values; FreeBSD loopback limits (accept queue, RST rate limit) raised in CI | ✅ done |
-| P28 | 1.0 release: version 1.0.0, release notes, docs versioned as 1.0 | ✅ done |
+| P28 | 1.0 release: version 1.0, release notes, docs versioned as 1.0 | ✅ done |
+| P29 | Release version `1.0` (tag `v1.0`), not `1.0.0` | ✅ done |
 
 wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
 

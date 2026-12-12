@@ -87,7 +87,7 @@ It is a pull endpoint only; pushing (OTLP, remote-write, InfluxDB) stays in GATF
 
 ### 2.7 Versions
 
-GATF should pin `v1.0.0`, which has everything in this document (P0–P28). An older pin (`v0.1-alpha` has only P0–P11: `--json`, `--hist-out`/`merge`, `--prometheus`, `--targets`/HAR) lacks the newer keys, so GATF should feature-detect: a missing JSON key means an older wperfk, so fall back to GATF's own logic.
+GATF should pin `v1.0`, which has everything in this document (P0–P28). An older pin (`v0.1-alpha` has only P0–P11: `--json`, `--hist-out`/`merge`, `--prometheus`, `--targets`/HAR) lacks the newer keys, so GATF should feature-detect: a missing JSON key means an older wperfk, so fall back to GATF's own logic.
 
 ## 3. Coming from wperfk (code to these; the final shape lands with the phase)
 

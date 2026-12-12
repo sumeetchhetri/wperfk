@@ -40,7 +40,7 @@ Thresholds: 2 passed, 1 failed
 ```yaml
 - name: Load test
   run: |
-    curl -fsSL https://github.com/sumeetchhetri/wperfk/releases/download/v1.0.0/wperfk_1.0.0_linux_amd64.tar.gz | tar -xz
+    curl -fsSL https://github.com/sumeetchhetri/wperfk/releases/download/v1.0/wperfk_1.0_linux_amd64.tar.gz | tar -xz
     ./wperfk -t2 -c50 -d60s -R 1000 --json \
       --threshold 'p99<250ms,errors<0.1%' --threshold 'achieved>=95%' \
       "$STAGING_URL" > perf.json

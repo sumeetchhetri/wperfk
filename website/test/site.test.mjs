@@ -69,7 +69,7 @@ test('site settings from env', () => {
     siteUrl: 'https://sumeetchhetri.github.io',
     baseUrl: '/wperfk/',
     repoUrl: 'https://github.com/sumeetchhetri/wperfk',
-    release: '1.0.0',
+    release: '1.0',
   });
   const e = siteEnv({ WPERFK_SITE_URL: 'https://wperfk.example.org/', WPERFK_SITE_BASE: '/', WPERFK_RELEASE_VERSION: 'v0.2.1' });
   assert.equal(e.siteUrl, 'https://wperfk.example.org');

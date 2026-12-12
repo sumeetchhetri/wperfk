@@ -25,7 +25,7 @@
 #include "hreq.h"
 
 #ifndef VERSION
-#define VERSION  "1.0.0"
+#define VERSION  "1.0"
 #endif
 #define RECVBUF  8192
 #define SAMPLES  100000000

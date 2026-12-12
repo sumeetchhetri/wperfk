@@ -126,6 +126,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P26 | Plain `-R` on the global schedule: no 5 ms connection stagger, no 10 s calibration; `-c` remainder spread over threads | | ✅ |
 | P27 | FreeBSD CI green: a `--warmup` crash under clang fixed; FreeBSD loopback limits raised in CI | | ✅ |
 | P28 | 1.0 release: version, release notes, versioned docs | | ✅ |
+| P29 | Release version `1.0` (tag `v1.0`), not `1.0.0` | | ✅ |
 | later | riscv64 | G17 | |
 | GATF | Shared data, HTML reports, distributed workers, gRPC, WebSocket, config, proxy (see [GATF.md](GATF.md)) | G8, G12–G16, G18 | → GATF |
 

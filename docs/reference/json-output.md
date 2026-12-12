@@ -9,7 +9,7 @@ description: Every field of wperfk --json, with types, units and when each is nu
 `--json` prints one JSON object on stdout when the run ends; the text report and anything a Lua script prints go to stderr. `wperfk merge --json` prints the same shape. Latencies are in microseconds (`latency_unit` is `"us"`). Keys appear in the order below; new keys may be added in later versions, so ignore keys you don't know. On Windows the output has CRLF line endings, and is still valid JSON.
 
 ```json
-{"tool":"wperfk","version":"1.0.0","url":"http://127.0.0.1:8080/","mode":"rate","rate":2000,
+{"tool":"wperfk","version":"1.0","url":"http://127.0.0.1:8080/","mode":"rate","rate":2000,
  "threads":2,"connections":16,"duration_s":5,"pipeline":1,"warmup_s":0,"requests_limit":0,"bailout":0,
  "stopped_by":"duration","protocol":"http/1.1","runtime_us":5000075,
  "requests":9971,"bytes":1146665,"requests_per_sec":1994.17,"bytes_per_sec":229329.56,
