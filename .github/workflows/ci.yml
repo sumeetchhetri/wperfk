@@ -199,6 +199,13 @@ jobs:
             gmake STATIC=1 $OSSL check
             file wperfk
             ./wperfk -v
-            pkg install -y py311-h2 || echo "no py311-h2: HTTP/2 smoke tests skipped"
-            pkg install -y py311-aioquic || echo "no py311-aioquic: HTTP/3 smoke tests skipped"
-            bash tests/smoke.sh ./wperfk
+            # packages are named for the default python3 (py312-... today, not py311-...)
+            PYP=py$(python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')
+            pkg install -y $PYP-h2 || echo "no $PYP-h2: HTTP/2 smoke tests skipped"
+            pkg install -y $PYP-aioquic || echo "no $PYP-aioquic: HTTP/3 smoke tests skipped"
+            # Loopback as on the Linux runners: the accept queue is capped at 128 by default
+            # (400 connections at once overflow it, and FreeBSD resets them), and refusals
+            # (RSTs to a closed port) are rate-limited to 200/s, which can leave a connect
+            # to a closed port unanswered instead of refused.
+            sysctl kern.ipc.soacceptqueue=4096 net.inet.icmp.icmplim=0 net.inet.tcp.blackhole=0 net.inet.udp.blackhole=0 || true
+            bash tests/smoke.sh ./wperfk || { dmesg | tail -n 30; exit 1; }

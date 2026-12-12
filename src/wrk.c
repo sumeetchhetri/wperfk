@@ -534,7 +534,6 @@ int main(int argc, char **argv) {
     print_stats_header();
     print_stats("Latency", latency_stats, format_time_us);
     print_stats("Req/Sec", statistics.requests, format_metric);
-//    if (cfg.latency) print_stats_latency(latency_stats);
 
     if (cfg.latency) {
         print_hdr_latency(latency_histogram,
@@ -996,8 +995,13 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
 static int sample_rate(aeEventLoop *loop, long long id, void *data) {
     thread *thread = data;
 
-    uint64_t elapsed_ms = (time_us() - thread->start) / 1000;
-    uint64_t requests = (thread->requests / (double) elapsed_ms) * 1000;
+    // end_warmup restarts thread->start: the first sample after it can come under a
+    // millisecond later (--warmup is a whole number of these intervals). A rate over
+    // no time is inf or NaN, whose conversion to an integer is undefined (clang made
+    // it out of the histogram's range and aborted). Let that sample wait an interval.
+    uint64_t now = time_us(), elapsed_us = now - thread->start;
+    if (elapsed_us < 1000) return thread->interval;
+    uint64_t requests = (uint64_t) (thread->requests * 1e6 / elapsed_us);
 
     if (!thread->warming) {
         pthread_mutex_lock(&statistics.mutex);
@@ -1006,7 +1010,7 @@ static int sample_rate(aeEventLoop *loop, long long id, void *data) {
     }
 
     thread->requests = 0;
-    thread->start    = time_us();
+    thread->start    = now;
 
     return thread->interval;
 }
@@ -2203,18 +2207,6 @@ static void print_hdr_latency(struct hdr_histogram* histogram, const char* descr
     }
     printf("\n%s\n", "  Detailed Percentile spectrum:");
     hdr_percentiles_print(histogram, stdout, 5, 1000.0, CLASSIC);
-}
-
-static void print_stats_latency(stats *stats) {
-    long double percentiles[] = { 50.0, 75.0, 90.0, 99.0, 99.9, 99.99, 99.999, 100.0 };
-    printf("  Latency Distribution\n");
-    for (size_t i = 0; i < sizeof(percentiles) / sizeof(long double); i++) {
-        long double p = percentiles[i];
-        uint64_t n = stats_percentile(stats, p);
-        printf("%7.3Lf%%", p);
-        print_units(n, format_time_us, 10);
-        printf("\n");
-    }
 }
 
 static int scan_rate(char *s, uint64_t *rate) {

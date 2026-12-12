@@ -99,6 +99,20 @@ static struct hdr_histogram *hist(const int64_t *values, size_t n) {
     return h;
 }
 
+// Values the histogram cannot hold are refused (false), never an abort: a rate over
+// no time (inf or NaN, converted to an integer) once crashed `--warmup` runs under clang.
+static void test_hdr_out_of_range(void) {
+    struct hdr_histogram *h;
+    hdr_init(1, MAX_LATENCY, 3, &h);
+    CHECK(hdr_record_value(h, MAX_LATENCY));
+    CHECK(!hdr_record_value(h, -1));
+    CHECK(!hdr_record_value(h, INT64_MIN));
+    CHECK(!hdr_record_value(h, INT64_MAX));
+    CHECK(!hdr_record_values(h, INT64_MAX, 3));
+    CHECK(h->total_count == 1);
+    free(h);
+}
+
 static bool thresholds_pass(const char *spec, const run_result *r) {
     threshold_reset();
     if (threshold_add(spec)) return false;
@@ -790,6 +804,7 @@ static void test_hreq(void) {
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
+    test_hdr_out_of_range();
     test_scan_rate();
     test_scan_units();
     test_expect_status();

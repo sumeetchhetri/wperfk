@@ -212,6 +212,9 @@ size_t hdr_get_memory_size(struct hdr_histogram *h)
 
 bool hdr_record_value(struct hdr_histogram* h, int64_t value)
 {
+    // Out of range: refuse, as documented, instead of tripping counts_index's asserts.
+    if (value < 0 || get_bucket_index(h, value) >= h->bucket_count) return false;
+
     int32_t counts_index = counts_index_for(h, value);
 
     if (counts_index < 0 || h->counts_len <= counts_index)
@@ -227,6 +230,9 @@ bool hdr_record_value(struct hdr_histogram* h, int64_t value)
 
 bool hdr_record_values(struct hdr_histogram* h, int64_t value, int64_t count)
 {
+    // Out of range: refuse, as documented, instead of tripping counts_index's asserts.
+    if (value < 0 || get_bucket_index(h, value) >= h->bucket_count) return false;
+
     int32_t counts_index = counts_index_for(h, value);
 
     if (counts_index < 0 || h->counts_len <= counts_index)
