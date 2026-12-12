@@ -78,7 +78,7 @@ echo $?   # 0: passed; 4: a threshold failed
 `--json` prints one JSON object on stdout, and moves the human report to stderr. `--threshold` makes the exit code a verdict:
 
 ```json
-{"tool":"wperfk","version":"0.1.0-dev","url":"http://127.0.0.1:8080/","mode":"rate","rate":2000,
+{"tool":"wperfk","version":"1.0.0","url":"http://127.0.0.1:8080/","mode":"rate","rate":2000,
  "requests":9971,"requests_per_sec":1994.17,"rate_achieved_pct":99.71,
  "errors":{"total":0,"connect":0,"read":0,"write":0,"timeout":0,"status":0,"mismatch":0,"reset":0},
  "status_codes":{"200":9971},"latency_unit":"us",

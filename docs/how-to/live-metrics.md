@@ -30,7 +30,7 @@ wperfk -t4 -c100 -d10m -R 5000 --prometheus 0.0.0.0:9100 URL
 Serves `/metrics` on the given address (default host `127.0.0.1`, so `--prometheus 9100` is local only) for as long as the run lasts:
 
 ```text
-wperfk_info{version="0.1.0-dev",mode="rate",url="http://127.0.0.1:8080/"} 1
+wperfk_info{version="1.0.0",mode="rate",url="http://127.0.0.1:8080/"} 1
 wperfk_running 1
 wperfk_elapsed_seconds 1.530
 wperfk_connections 4

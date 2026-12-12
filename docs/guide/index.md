@@ -73,4 +73,4 @@ description: The map of the wperfk documentation - every page, grouped by what y
 | [Comparison with other tools](../COMPARISON.md) | k6, Gatling, Locust, JMeter, oha, vegeta and more; the roadmap |
 | [GATF integration](../GATF.md) | wperfk as GATF's load engine: scope split and contract |
 | [Troubleshooting and FAQ](troubleshooting.md) | Errors and surprising numbers |
-| [Release notes](../release-notes/unreleased.md) | What changed |
+| [Release notes](../release-notes/1.0.md) | What changed |

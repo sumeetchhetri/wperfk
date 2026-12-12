@@ -5,7 +5,7 @@
 //   WPERFK_SITE_BASE   base path, default /wperfk/ (set but empty: /)
 //   WPERFK_SITE_CNAME  custom domain; prepare.mjs writes static/CNAME only when it is set
 //   WPERFK_REPO_URL    source links, default https://github.com/sumeetchhetri/wperfk
-//   WPERFK_RELEASE_VERSION  the release the Downloads page names (a tag, with or without the v), default 0.1-alpha
+//   WPERFK_RELEASE_VERSION  the release the Downloads page names (a tag, with or without the v), default 1.0.0
 // No analytics, no third-party scripts or fonts: search is local (@easyops-cn/docusaurus-search-local).
 import fs from 'node:fs';
 import path from 'node:path';

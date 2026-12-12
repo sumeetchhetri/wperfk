@@ -39,6 +39,6 @@ The whole map is on the [documentation home](guide/index.md).
 
 ## Status
 
-wperfk is **alpha**: `0.1-alpha` is the current release, and the features documented here are on `main`. Options and output formats are stable in intent, and new fields are only ever added: readers of `--json` and `--interval-out` should ignore keys they don't know. See the [release notes](release-notes/unreleased.md).
+`1.0` is the current release. Options and output formats are stable: new fields are only ever added, so readers of `--json` and `--interval-out` should ignore keys they don't know. See the [release notes](release-notes/1.0.md).
 
 wperfk is open source under the Apache License 2.0: [github.com/sumeetchhetri/wperfk](https://github.com/sumeetchhetri/wperfk). It is based on wrk2, keeps its full git history, and re-implements independently what wrk added after its licence changed; the reasoning is in the [README](../README.md#why-not-wrk3-licence-note).
