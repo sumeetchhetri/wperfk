@@ -61,7 +61,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(b))); self.end_headers(); self.wfile.write(b)
     do_GET=do_POST=do_PUT=do_DELETE=_r
     def log_message(self,*a): pass
-class S(socketserver.ThreadingMixIn, http.server.HTTPServer): daemon_threads=True; allow_reuse_address=True; request_queue_size=1024
+class S(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads=True; allow_reuse_address=True; request_queue_size=1024
+    # HTTPServer.server_bind looks up socket.getfqdn() of the address: a reverse DNS
+    # lookup that took over 30 s on GitHub's Intel macOS runners. The name is unused here.
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = '127.0.0.1', self.server_address[1]
 if sys.argv[1].startswith('unix:'):   # unix:/path/to.sock
     import os
     class US(socketserver.ThreadingMixIn, socketserver.UnixStreamServer): daemon_threads=True

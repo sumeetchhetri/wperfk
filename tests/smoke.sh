@@ -14,14 +14,15 @@ MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$t
   -days 1 -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1 ||
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem" \
   -days 1 -subj /CN=localhost >/dev/null 2>&1
-$PY tests/server.py $HTTP </dev/null >/dev/null 2>&1 & p1=$!
+$PY tests/server.py $HTTP </dev/null >/dev/null 2>"$tmp/srv-p1.log" & p1=$!
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/ck.pem" -out "$tmp/cc.pem" \
   -days 1 -subj /CN=wperfk-client >/dev/null 2>&1
-$PY tests/server.py $HTTPS "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>&1 & p2=$!
+$PY tests/server.py $HTTPS "$tmp/c.pem" "$tmp/k.pem" </dev/null >/dev/null 2>"$tmp/srv-p2.log" & p2=$!
 MTLS=$((18444+OFF))   # requires a client certificate
-$PY tests/server.py $MTLS "$tmp/c.pem" "$tmp/k.pem" "$tmp/cc.pem" </dev/null >/dev/null 2>&1 & p3=$!
+$PY tests/server.py $MTLS "$tmp/c.pem" "$tmp/k.pem" "$tmp/cc.pem" </dev/null >/dev/null 2>"$tmp/srv-p3.log" & p3=$!
 IDLE=$((18082+OFF))   # closes keep-alive connections idle for 0.3 s
-WPK_IDLE=0.3 $PY tests/server.py $IDLE </dev/null >/dev/null 2>&1 & p4=$!
+WPK_IDLE=0.3 $PY tests/server.py $IDLE </dev/null >/dev/null 2>"$tmp/srv-p4.log" & p4=$!
+p5=
 trap 'kill $p1 $p2 $p3 $p4 $p5 2>/dev/null; rm -rf "$tmp"' EXIT
 # Wait until each server accepts connections (up to 30 s): a fixed sleep was too short for
 # the TLS servers on slow macOS runners.
@@ -37,7 +38,7 @@ for p in map(int, sys.argv[1:]):
             time.sleep(0.1)
 " "$@"
 }
-wait_ports $HTTP $HTTPS $MTLS $IDLE || exit 1
+wait_ports $HTTP $HTTPS $MTLS $IDLE || { for f in "$tmp"/srv-*.log; do echo "== $f"; cat "$f"; done; exit 1; }
 
 fail=0
 run() { # name, args...
