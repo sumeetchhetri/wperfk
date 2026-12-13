@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+PackageIdentifier: SumeetChhetri.wperfk
+PackageVersion: 1.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: wperfk.exe
+    PortableCommandAlias: wperfk
+MinimumOSVersion: 10.0.0.0
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/sumeetchhetri/wperfk/releases/download/v1.0/wperfk_1.0_windows_amd64.zip
+    InstallerSha256: 2B8E48C2C6B113C086F3E30FEEF1558B92C1CADA75D75D57652FC1AD1913A3FC
+  - Architecture: arm64
+    InstallerUrl: https://github.com/sumeetchhetri/wperfk/releases/download/v1.0/wperfk_1.0_windows_arm64.zip
+    InstallerSha256: D287BFD13508414B35926EE872D706196800A560185E9DB89E4A734B9BCC706D
+ManifestType: installer
+ManifestVersion: 1.10.0

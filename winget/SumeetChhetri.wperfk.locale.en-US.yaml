@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.10.0.schema.json
+PackageIdentifier: SumeetChhetri.wperfk
+PackageVersion: 1.0
+PackageLocale: en-US
+Publisher: Sumeet Chhetri
+PublisherUrl: https://github.com/sumeetchhetri
+PackageName: wperfk
+PackageUrl: https://github.com/sumeetchhetri/wperfk
+License: Apache-2.0
+LicenseUrl: https://github.com/sumeetchhetri/wperfk/blob/main/LICENSE
+ShortDescription: "HTTP benchmarking tool with Lua scripting: wrk and wrk2 modes in one binary"
+Tags:
+  - benchmark
+  - http
+  - load-testing
+  - lua
+  - wrk
+ReleaseNotesUrl: https://github.com/sumeetchhetri/wperfk/releases/tag/v1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.10.0
