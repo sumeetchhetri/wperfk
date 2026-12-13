@@ -11,11 +11,17 @@ local wrk = {
 
 function wrk.resolve(host, service)
    local addrs = wrk.lookup(host, service)
+   local probe, routable = #addrs > 1, nil
    for i = #addrs, 1, -1 do
-      if not wrk.connect(addrs[i]) then
+      local ok, route = wrk.connect(addrs[i], probe)
+      if route then routable = addrs[i] end
+      if not ok then
          table.remove(addrs, i)
       end
    end
+   -- HTTP/3, every UDP port closed: keep the first routable address, so its connects
+   -- fail as connect errors, as they do for a closed TCP port.
+   if #addrs == 0 and routable then addrs = { routable } end
    wrk.addrs = addrs
 end
 

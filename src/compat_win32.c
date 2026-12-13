@@ -113,6 +113,12 @@ bool wpk_would_block(void) {
     return WSAGetLastError() == WSAEWOULDBLOCK;
 }
 
+// Winsock reports an ICMP port unreachable on a connected UDP socket as a reset.
+bool wpk_refused(void) {
+    int e = WSAGetLastError();
+    return e == WSAECONNRESET || e == WSAECONNREFUSED;
+}
+
 int wpk_readable(int fd) {
     u_long n = 0;
     return ioctlsocket(wpk_native(fd), FIONREAD, &n) == SOCKET_ERROR ? 0 : (int) n;

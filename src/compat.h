@@ -30,6 +30,7 @@ int     wpk_sock_error(int fd);   // pending SO_ERROR (0: none)
 ssize_t wpk_recv(int fd, void *buf, size_t len);
 ssize_t wpk_send(int fd, const void *buf, size_t len);
 bool    wpk_would_block(void);
+bool    wpk_refused(void);    // the last send/recv failed: ICMP port unreachable (UDP)
 int     wpk_readable(int fd);
 SOCKET  wpk_native(int fd);
 #define wpk_ssl_fd(fd) ((int) wpk_native(fd))
@@ -92,6 +93,8 @@ static inline ssize_t wpk_send(int fd, const void *buf, size_t len) { return wri
 static inline bool wpk_would_block(void) {
     return errno == EAGAIN || errno == EWOULDBLOCK;
 }
+
+static inline bool wpk_refused(void) { return errno == ECONNREFUSED; }
 
 static inline int wpk_readable(int fd) {
     int n;

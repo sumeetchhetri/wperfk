@@ -372,6 +372,7 @@ make STATIC=1 CC=x86_64-w64-mingw32-gcc-posix WITH_OPENSSL=/path/to/mingw/openss
 | P27 | FreeBSD CI green: the first `Req/Sec` sample after `--warmup` could divide by zero and abort clang builds; histograms refuse out-of-range values; FreeBSD loopback limits (accept queue, RST rate limit) raised in CI | ✅ done |
 | P28 | 1.0 release: version 1.0, release notes, docs versioned as 1.0 | ✅ done |
 | P29 | Release version `1.0` (tag `v1.0`), not `1.0.0` | ✅ done |
+| P30 | Release CI green on every platform: HTTP/3 skips an address whose UDP port is closed (`localhost` as `::1`), Windows reports print real numbers and `--source-ip` works, vendored ngtcp2 headers win over installed ones, sturdier smoke tests, rate-mode CPU budget 2.0× wrk2 | ✅ done |
 
 wperfk is the load engine of [GATF](https://github.com/sumeetchhetri/gatf). Scenarios, reports, distributed workers, data feeders and non-HTTP protocols live in GATF; wperfk stays a fast, portable HTTP engine.
 

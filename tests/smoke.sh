@@ -8,6 +8,10 @@ OFF=${WPK_PORT_OFFSET:-0}   # shift every port, so parallel runs do not collide
 HTTP=$((18080+OFF)); HTTPS=$((18443+OFF))
 tmp=$(mktemp -d)
 # MSYS2 would rewrite /CN=... as a path for native openssl.exe; no-op elsewhere.
+# The names go in subjectAltName: OpenSSL 4 (MSYS2's) no longer matches a host name against the CN.
+# (An openssl without -addext, such as an old LibreSSL, gets the CN only.)
+MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem" \
+  -days 1 -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1 ||
 MSYS2_ARG_CONV_EXCL='/CN=' openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/k.pem" -out "$tmp/c.pem" \
   -days 1 -subj /CN=localhost >/dev/null 2>&1
 $PY tests/server.py $HTTP </dev/null >/dev/null 2>&1 & p1=$!
@@ -19,7 +23,21 @@ $PY tests/server.py $MTLS "$tmp/c.pem" "$tmp/k.pem" "$tmp/cc.pem" </dev/null >/d
 IDLE=$((18082+OFF))   # closes keep-alive connections idle for 0.3 s
 WPK_IDLE=0.3 $PY tests/server.py $IDLE </dev/null >/dev/null 2>&1 & p4=$!
 trap 'kill $p1 $p2 $p3 $p4 $p5 2>/dev/null; rm -rf "$tmp"' EXIT
-sleep 2
+# Wait until each server accepts connections (up to 30 s): a fixed sleep was too short for
+# the TLS servers on slow macOS runners.
+wait_ports() {
+  $PY -c "
+import socket, sys, time
+end = time.time() + 30
+for p in map(int, sys.argv[1:]):
+    while True:
+        try: socket.create_connection(('127.0.0.1', p), 1).close(); break
+        except OSError:
+            if time.time() > end: sys.exit('server on port %d did not start' % p)
+            time.sleep(0.1)
+" "$@"
+}
+wait_ports $HTTP $HTTPS $MTLS $IDLE || exit 1
 
 fail=0
 run() { # name, args...
@@ -213,10 +231,11 @@ $PY -c "
 import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 s.bind(('127.0.0.1', $GONE)); s.listen(8); c, _ = s.accept(); c.close(); s.close()" & gone=$!
 sleep 0.5
+# (Windows retries a refused connect for about 2 s before failing it, hence -d3s.)
 # (up to -c connections can reach its accept queue before it closes: those connect, then
 # reset as read errors; every later attempt is refused)
 expect refused          "d['requests']==0 and d['errors']['connect']>0 and d['errors']['read']<=d['connections'] and d['connections_opened']<=d['connections']" \
-       -t1 -c2 -d1s http://127.0.0.1:$GONE/
+       -t1 -c2 -d3s http://127.0.0.1:$GONE/
 kill $gone 2>/dev/null
 # timeouts count only requests in flight: 4 connections at 1 req/s idle 4 s each, no timeouts;
 # a response slower than --timeout still counts. P26: one schedule for all connections, so 1 req/s
@@ -412,7 +431,7 @@ assert d['pipeline'] > 1 or t[0]['latency']['p50'] < 30000 <= t[2]['latency']['p
 " "$tmp/out.json"; then echo "ok   $name"; else echo "FAIL $name"; cat "$tmp/out.json" "$tmp/err"; fail=1; fi
 }
 pt_check targets-stats        -t2 -c4 -d1s
-pt_check targets-stats-rate   -t1 -c3 -d2s -R 60
+pt_check targets-stats-rate   -t1 -c3 -d2s -R 30   # 100 ms per connection: twice /slow's 50 ms
 pt_check targets-stats-pipe   -t1 -c2 -d1s -p 3
 out=$("$BIN" -t1 -c2 -d1s --latency --targets "$tmp/pt.txt" 2>&1)
 if echo "$out" | grep -q "^Targets" && echo "$out" | grep -qE "^ +3  GET +http://127.0.0.1:$HTTP/slow"; then echo "ok   targets-table"
@@ -511,7 +530,7 @@ print(b.decode() or '{}')"; }
   grep -q H2_RESPONSE_OK "$tmp/err" || { echo "FAIL h2c-lua-response (trailers)"; cat "$tmp/err"; fail=1; }
   expect h2c-expect-status "rc==3 and d['errors']['mismatch']==d['requests']>0" -t1 -c2 -d1s -p 2 --h2c --expect-status 204 $C/
   expect h2-expect-body   "rc==0 and $ok200"                         -t1 -c2 -d1s -p 2 --http2 --expect-body token $S/
-  expect h2c-requests     "d['requests']==50 and d['stopped_by']=='requests'" -t2 -c4 -n 50 -p 8 --h2c $C/
+  expect h2c-requests     "d['requests']==50 and d['stopped_by']=='requests'" -t2 -c4 -n 50 -d 20s -p 8 --h2c $C/
   # GOAWAY after every response: reconnects, not errors (streams above its last id were never processed)
   expect h2c-goaway       "$ok200 and d['reconnects']>=d['requests']-2" -t1 -c2 -d1s -p 8 --h2c $C/goaway
   # RST_STREAM: errors.reset, not read errors
@@ -568,7 +587,7 @@ elif $PY -c "import aioquic" 2>/dev/null; then
   expect h3-lua-response  "$ok200" -t1 -c2 -d1s -p 4 -s "$tmp/h2resp.lua" --http3 $Q/trailers
   grep -q H2_RESPONSE_OK "$tmp/err" || { echo "FAIL h3-lua-response (trailers)"; cat "$tmp/err"; fail=1; }
   expect h3-expect-status "rc==3 and d['errors']['mismatch']==d['requests']>0" -t1 -c2 -d1s --http3 --expect-status 204 $Q/
-  expect h3-requests      "d['requests']==50 and d['stopped_by']=='requests'" -t2 -c4 -n 50 -p 8 --http3 $Q/
+  expect h3-requests      "d['requests']==50 and d['stopped_by']=='requests'" -t2 -c4 -n 50 -d 20s -p 8 --http3 $Q/
   # GOAWAY, then the server closes: reconnects, not errors
   expect h3-goaway        "$ok200 and d['reconnects']>=d['requests']-2"   -t1 -c2 -d1s -p 8 --http3 $Q/goaway
   expect h3-rst           "d['requests']==0 and d['errors']['reset']>0 and d['errors']['read']==0" -t1 -c2 -d1s --http3 $Q/rst

@@ -31,6 +31,9 @@ else ifeq ($(TARGET), windows)
 	# gnu99: MinGW hides POSIX names (fdopen, dup, ...) under strict C99.
 	CFLAGS  := $(filter-out -std=c99,$(CFLAGS)) -std=gnu99
 	CFLAGS  += -D_WIN32_WINNT=0x0601 -DWIN32_LEAN_AND_MEAN -DNOGDI -DNOMINMAX
+	# MinGW's own printf: the UCRT one prints an 80-bit long double (%Lf, used by every
+	# report line) as 0, so Windows reports showed 0.00 for latency, rates and durations.
+	CFLAGS  += -D__USE_MINGW_ANSI_STDIO=1
 	CFLAGS  += -Isrc/compat/win32 -Ideps/wepoll
 	LIBS    += -lws2_32 -lcrypt32 -lbcrypt -luser32 -ladvapi32 -lgdi32 -lwinmm
 	# Native MSYS2: don't rely on LuaJIT parsing `uname -s` (which varies by
@@ -119,9 +122,14 @@ ifeq ($(HTTP3),1)
 	           $(patsubst $(NGHTTP3)/%.c,$(ODIR)/h3/%.o,$(wildcard $(NGHTTP3)/*.c)) \
 	           $(ODIR)/h3/crypto_shared.o $(ODIR)/h3/crypto_ossl.o
 	H3_GEN  := $(ODIR)/h3/ngtcp2/version.h $(ODIR)/h3/nghttp3/version.h $(ODIR)/h3/sfparse/sfparse.h
-	# -isystem: their headers warn under -std=c99 with clang (a C11 typedef redefinition)
-	CFLAGS  += -DHAVE_HTTP3 -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB -isystem $(NGTCP2)/lib/includes \
-	           -isystem $(NGTCP2)/crypto/includes -isystem $(NGHTTP3)/includes -I$(ODIR)/h3
+	# -I, not -isystem: an installed ngtcp2 (Homebrew's, in /usr/local/include on Intel macOS)
+	# must not shadow the vendored headers. Their headers warn under -std=c99 with clang
+	# (a C11 typedef redefinition), hence -Wno-typedef-redefinition there.
+	CFLAGS  := -I$(NGTCP2)/lib/includes -I$(NGTCP2)/crypto/includes -I$(NGHTTP3)/includes -I$(ODIR)/h3 \
+	           $(CFLAGS) -DHAVE_HTTP3 -DNGTCP2_STATICLIB -DNGHTTP3_STATICLIB
+	ifneq ($(findstring clang,$(shell $(CC) --version 2>/dev/null)),)
+		CFLAGS += -Wno-typedef-redefinition
+	endif
 	OBJ     += $(H3_OBJ)
 	# what their configure scripts find; WORDS_BIGENDIAN from the compiler
 	H3_DEFS := $(NGHTTP2_DEFS) -DHAVE_UNISTD_H

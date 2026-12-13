@@ -26,4 +26,7 @@ status sock_read(connection *, size_t *);
 status sock_write(connection *, char *, size_t, size_t *);
 size_t sock_readable(connection *);
 
+// HTTP/3 address probe on a connected UDP socket: true if its port is closed.
+bool udp_port_closed(int fd);
+
 #endif /* NET_H */

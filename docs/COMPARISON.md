@@ -127,6 +127,7 @@ One gap per phase where possible; each phase is one patch and one commit. Revise
 | P27 | FreeBSD CI green: a `--warmup` crash under clang fixed; FreeBSD loopback limits raised in CI | | ✅ |
 | P28 | 1.0 release: version, release notes, versioned docs | | ✅ |
 | P29 | Release version `1.0` (tag `v1.0`), not `1.0.0` | | ✅ |
+| P30 | Release CI green on every platform (HTTP/3 address choice, Windows output, build and test fixes) | | ✅ |
 | later | riscv64 | G17 | |
 | GATF | Shared data, HTML reports, distributed workers, gRPC, WebSocket, config, proxy (see [GATF.md](GATF.md)) | G8, G12–G16, G18 | → GATF |
 

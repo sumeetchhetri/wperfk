@@ -5,6 +5,7 @@
 #include <sys/time.h>
 #include <string.h>
 #include "script.h"
+#include "net.h"
 #include "llhttp.h"
 #include "url.h"
 #include "stats.h"
@@ -655,16 +656,23 @@ void script_udp(bool udp) {
     probe_udp = udp;
 }
 
+// wrk.connect(addr [, probe]): true if addr accepts a connection. HTTP/3 with probe set
+// (wrk.resolve sets it when a name has several addresses): false also when the UDP port is
+// closed, and a second result says whether the address had a route at all.
 static int script_wrk_connect(lua_State *L) {
+    bool probe = lua_toboolean(L, 2);
+    lua_settop(L, 1);   // checkaddr reads the top of the stack
     struct addrinfo *addr = checkaddr(L);
-    int fd, connected = 0;
+    int fd, connected = 0, routable = 0;
     if ((fd = probe_udp ? wpk_socket(addr->ai_family, SOCK_DGRAM, IPPROTO_UDP)
                         : wpk_socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol)) != -1) {
-        connected = wpk_connect(fd, addr->ai_addr, addr->ai_addrlen) == 0;
+        routable = connected = wpk_connect(fd, addr->ai_addr, addr->ai_addrlen) == 0;
+        if (connected && probe_udp && probe && udp_port_closed(fd)) connected = 0;
         wpk_close(fd);
     }
     lua_pushboolean(L, connected);
-    return 1;
+    lua_pushboolean(L, routable);
+    return 2;
 }
 
 static int script_wrk_time_us(lua_State *L) {

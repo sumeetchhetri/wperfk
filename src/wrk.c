@@ -230,13 +230,15 @@ int main(int argc, char **argv) {
         return merge_main(argc - 1, argv + 1);
     }
 
-    if (parse_args(&cfg, &url, &parts, headers, argc, argv)) {
-        usage();
+    // Before parse_args: --source-ip resolves addresses, and on Windows getaddrinfo
+    // fails until Winsock is started.
+    if (wpk_net_init()) {
+        fprintf(stderr, "unable to initialize networking\n");
         exit(1);
     }
 
-    if (wpk_net_init()) {
-        fprintf(stderr, "unable to initialize networking\n");
+    if (parse_args(&cfg, &url, &parts, headers, argc, argv)) {
+        usage();
         exit(1);
     }
 
@@ -2452,29 +2454,45 @@ static void interleave_origins(const uint64_t *conns, uint32_t n, uint64_t total
     zfree(cur);
 }
 
+static struct addrinfo *addr_copy(const struct addrinfo *a) {
+    struct addrinfo *c = zcalloc(sizeof(*c));
+    *c = *a;
+    c->ai_next = NULL;
+    c->ai_canonname = NULL;
+    c->ai_addr = zmalloc(a->ai_addrlen);
+    memcpy(c->ai_addr, a->ai_addr, a->ai_addrlen);
+    return c;
+}
+
 // First address of host:service that accepts a connection (as wrk.resolve picks).
 static struct addrinfo *resolve_origin(const char *host, const char *service) {
     struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM }, *res, *a, *found = NULL;
+    const struct addrinfo *routable = NULL;   // HTTP/3: the first address with a route
     int rc = getaddrinfo(host, service, &hints, &res);
     if (rc) {
         fprintf(stderr, "unable to resolve %s:%s %s\n", host, service, gai_strerror(rc));
         return NULL;
     }
+    bool several = res && res->ai_next;
     for (a = res; a && !found; a = a->ai_next) {
         // HTTP/3: probe with UDP, as wrk.connect() does (connect() then only checks the route)
         int fd = cfg.http3 ? wpk_socket(a->ai_family, SOCK_DGRAM, IPPROTO_UDP)
                            : wpk_socket(a->ai_family, a->ai_socktype, a->ai_protocol);
         if (fd == -1) continue;
         if (wpk_connect(fd, a->ai_addr, a->ai_addrlen) == 0) {
-            found = zcalloc(sizeof(*found));
-            *found = *a;
-            found->ai_next = NULL;
-            found->ai_canonname = NULL;
-            found->ai_addr = zmalloc(a->ai_addrlen);
-            memcpy(found->ai_addr, a->ai_addr, a->ai_addrlen);
+            if (!cfg.http3 || !several) {
+                found = addr_copy(a);
+            } else {
+                // Several addresses: take the first whose UDP port is not closed.
+                if (!routable) routable = a;
+                if (!udp_port_closed(fd)) found = addr_copy(a);
+            }
         }
         wpk_close(fd);
     }
+    // Every UDP port closed: the first routable address, whose connects then fail as
+    // connect errors, as they do for a closed TCP port.
+    if (!found && routable) found = addr_copy(routable);
     freeaddrinfo(res);
     if (!found) fprintf(stderr, "unable to connect to %s:%s\n", host, service);
     return found;
